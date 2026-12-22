@@ -732,6 +732,18 @@ test "comptime prep permits deterministic crypto and crc32 ops for untrusted cod
     assert prep_op_disallowed(m, memo, f, .CarryArith { dst: 0u32, scalar: .U64, op: .Add, lhs: 0u32, rhs: 0u32, carry: 0u32 }, false) is Option.None
 }
 
+test "comptime prep refuses volatile device accesses even inside trusted runtime bodies" {
+    let m = pt_mod([], [.Scalar { scalar: .U64 }], [])
+    let memo = compiler.abi_memo_at(m, .B64)
+    let f = pt_fn(0, [], [], 0, 0)
+    let load = compiler.BirOp.VolatileLoad { dst: 0, addr: 0, width: .U32 }
+    let store = compiler.BirOp.VolatileStore { addr: 0, val: 0, width: .U32 }
+    for trusted in [false, true] {
+        assert prep_op_disallowed(m, memo, f, load, trusted) is .Some(ld) && ld.contains("VolatileLoad")
+        assert prep_op_disallowed(m, memo, f, store, trusted) is .Some(st) && st.contains("VolatileStore")
+    }
+}
+
 priv fn pt_fiber_base_mod() -> compiler.BirModule {
     let types: Vec<compiler.BirTypeNode> = [.Scalar { scalar: .U64 }, .Buf { elem: 0u32 }]
     let refs: Vec<compiler.BirRef> = [

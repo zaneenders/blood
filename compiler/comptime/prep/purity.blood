@@ -161,6 +161,7 @@ priv fn prep_op_disallowed(m: compiler.BirModule, memo: compiler.AbiMemo, f: com
         .Park { .. } => if is_trusted_rt { Option.None } else { Option.Some("op Park: fiber parking is not allowed at comptime") },
         .PerfCounter { .. } => Option.Some("op PerfCounter: performance counters are not supported in native comptime yet"),
         .BufPushWithinCap { .. } => Option.Some("op BufPushWithinCap: capacity-dependent push is not deterministic at comptime"),
+        .VolatileLoad | .VolatileStore => .Some("op ${compiler.bir_op_name(op)}: device memory is not reachable at comptime"),
         .TestCheck { .. } => Option.Some("op TestCheck: test assertions are not supported in native comptime yet"),
         .InterruptTake { .. } => Option.Some("op InterruptTake: interruption is not allowed at comptime"),
         // Only trusted runtime bodies trap. Their site word is a folded VM integer, which a

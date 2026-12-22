@@ -5981,6 +5981,12 @@ test "own_cd: caller RtFree, payload, reload, and TaskInner whitelist are enforc
     m_tk_cast.functions[0].function.reg_types.push(1u32)
     m_tk_cast.functions[0].function.blocks[0].insts.push(vo_inst(compiler.BirOp.Cast { dst: 18u32, src_ty: tk_ty, dst_ty: 1u32, kind: compiler.BirCastKind.Bitcast, src: 17u32 }, Option.None))
     assert vo_err(m_tk_cast, thunk_ok.clone()) is Option.Some(OwnRule.LinearAtExit)
+    let m_tk_vs = m_ti.clone()
+    let vs_idx = m_tk_vs.functions[0].function.blocks[0].insts.len()
+    m_tk_vs.functions[0].function.blocks[0].insts.push(vo_inst(.VolatileStore { addr: 17, val: 13, width: .U64 }, .None))
+    assert vo_err(m_tk_vs, thunk_ok) is .Some(.LinearAtExit)
+    m_tk_vs.functions[0].function.blocks[0].insts[vs_idx] = vo_inst(.VolatileStore { addr: 13, val: 17, width: .U64 }, .None)
+    assert vo_err(m_tk_vs, thunk_ok) is .Some(.LinearAtExit)
     let m_tk_swap = m_ti.clone()
     m_tk_swap.functions[0].function.slots.append_move(move [
         compiler.BirSlot { id: 3u32, name: "ta", ty: tk_ty, kind: compiler.BirSlotKind.Local, ownership: compiler.BirSlotOwn.Ordinary },
