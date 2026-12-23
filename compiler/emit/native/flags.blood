@@ -208,7 +208,8 @@ priv fn native_plan_flags_with(purpose: blood.drive_core.EmitPurpose, cc: CcIden
     // rejects it before it swallows a flag appended here.
     if native_flags_hazard(c_flags) is .Some(_) { return c_flags.clone() }
     let has_cpu = native_has_cpu_flag(c_flags)
-    let planned: Vec<str> = if cc_target_resolved(cc.target) is Option.Some(pt) && pt.is_wasm() && !has_cpu {
+    let machine = cc_target_resolved(cc.target)
+    let planned: Vec<str> = if machine is Option.Some(pt) && pt.is_wasm() && !has_cpu {
         let seeded: Vec<str> = []
         let wi: u64 = 0u64
         while wi < cc.flags.len() {
@@ -231,7 +232,9 @@ priv fn native_plan_flags_with(purpose: blood.drive_core.EmitPurpose, cc: CcIden
         NativeSearchPaths.Absolute => native_normalize_search_flags(planned),
         NativeSearchPaths.Keep => planned,
     }
-    if !has_cpu {
+    if machine is .Some(pt) && pt == blood.drive_core.CORTEX_M33 {
+        for f in CORTEX_M33_FLAGS { out.push(f.clone()) }
+    } else if !has_cpu {
         let i: u64 = 0u64
         while i < cc.flags.len() {
             if cc_xclang_target_feature_at(cc.flags, i) is Option.Some { .. } {

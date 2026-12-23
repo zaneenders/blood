@@ -600,7 +600,7 @@ test "K2 build targets admit wasm, Apple app, library, header, IR and state flag
         assert qv2_link_refusal(.StaticLib, ok, Option.None) is Option.None
     }
     let win_rule = qv2_link_refusal(.StaticLib, "windows-x64", Option.None)
-    assert win_rule is Option.Some(why) && why == "--staticlib is supported for arm64 Apple and Linux ELF targets only; 'windows-x64' is not supported"
+    assert win_rule is Option.Some(why) && why == "--staticlib is supported for arm64 Apple, Linux ELF and Cortex-M33 targets only; 'windows-x64' is not supported"
     assert qv2_link_refusal(.StaticLib, "wasm32-unknown-unknown", Option.None) is Option.Some(_)
     assert qv2_link_refusal(.StaticLib, "macos-x64", Option.None) is Option.Some(_)
     assert qv2_link_refusal(.CDylib, "x86_64-unknown-linux-gnu", Option.Some("app.h")) is Option.None
@@ -902,6 +902,78 @@ test "qv2_header_output_collision_in walks to deepest resolvable ancestor and no
             assert !qv2_header_output_collision_in(.Windows, true, "\\\\?\\C:\\real\\.\\lib.dll", "C:\\real\\lib.dll")
             assert !qv2_header_output_collision_in(.Windows, true, "\\\\?\\C:\\real\\..\\real\\lib.dll", "\\\\?\\C:\\real\\lib.dll")
             assert qv2_header_output_collision_in(.Windows, true, "\\\\?\\C:\\real\\..\\lib.dll", "\\\\?\\C:\\real\\..\\LIB.DLL")
+        }
+    }
+}
+
+test "K2 Cortex-M33 archives link checked arithmetic and hard-float exports with a freestanding C caller" {
+    let target = blood.drive_core.CORTEX_M33
+    assert qv2_link_refusal(.StaticLib, target.triple(), .Some("app.h")) is .None
+    assert qv2_link_refusal(.Executable, "cortex-m33", .None) is .Some(reason) && reason.contains("--emit staticlib")
+    assert qv2_link_refusal(.CDylib, "thumbv8m.main-none-eabihf", .None) is .Some(_)
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let cc = blood.drive_core.cc_program_for(target)
+        if blood.drive_core.elf_staticlib_ar_program(cc) is .None { return }
+        if blood.drive_core.find_host_tool_for_cc("llvm-nm", .Llvm, cc) is .None { return }
+        let .Some(ld) = blood.drive_core.elf_staticlib_lld_program(target, cc) else { return }
+        let targets = std.sys.Process.run_status(std.sys.argv_command([cc.clone(), "--print-targets"]))?
+        if !targets.stdout.contains("thumb ") { return }
+        let dir = std.os.temp_dir(sse_tmp(), "blood-m33")?
+        defer { std.os.remove_all(dir) ?? () }
+        let root = "$dir/app"
+        tgt_write("$root/package.blood", r#"Package {
+    name: "app"
+    ffi: Ffi {
+        symbols: ["increment", "scale", "read_tick", "board_tick"]
+        common: Link { c_sources: ["board.c"] }
+    }
+}
+"#)?
+        tgt_write("$root/board.c", r#"#if !defined(__ARM_ARCH_8M_MAIN__) || !defined(__ARM_PCS_VFP) || !defined(__thumb__) || __STDC_HOSTED__
+#error Expected freestanding Thumb v8-M hard float
+#endif
+unsigned board_tick(void) { return 41; }
+"#)?
+        tgt_write("$root/lib.blood", r#"namespace app
+
+@export("increment")
+pub fn increment(x: u32) -> u32 { x + 1 }
+
+@export("scale")
+pub fn scale(x: f32) -> f32 { x * 2.0 }
+
+priv extern service Board {
+    fn tick() -> u32 = "board_tick";
+}
+
+@export("read_tick")
+pub fn read_tick() -> u32 { provide { Board } { Board.tick() } }
+"#)?
+        let archive = "$dir/libapp.a"
+        let header = "$dir/app.h"
+        tgt_write("$dir/check.c", r#"#include "app.h"
+float start(void) { return scale((float)increment(read_tick())); }
+"#)?
+        for dev in [false, true] {
+            let cmd = Command.Build { entry: "app", target: target.triple(), dev, kind: .StaticLib, out: archive.clone(), emit_header: .Some(header.clone()) }
+            let built = tgt_run(tgt_inv("$dir/db", cmd), root)?
+            assert built.code == 0
+            let h = tgt_read(header)?
+            assert h.contains("float scale(float x)") && !h.contains("blood_thread_enter")
+            let compiled = std.sys.Process.run_status(std.sys.argv_command([
+                cc.clone(), "--target=${target.triple()}", "-mcpu=cortex-m33", "-mthumb",
+                "-mfpu=fpv5-sp-d16", "-mfloat-abi=hard", "-ffreestanding", "-Werror",
+                "-c", "$dir/check.c", "-o", "$dir/check.o",
+            ]))?
+            assert compiled.status is .Code { code: 0 }
+            let linked = std.sys.Process.run_status(std.sys.argv_command([
+                ld.clone(), "-e", "start", "$dir/check.o", archive.clone(), "-o", "$dir/app.elf",
+            ]))?
+            assert linked.status is .Code { code: 0 }
+            let bytes = std.sys.Fs.read("$dir/app.elf")?
+            // ELFCLASS32, little-endian, EM_ARM and EF_ARM_ABI_FLOAT_HARD.
+            assert bytes.len() >= 52 && bytes[4] == 1 && bytes[5] == 1 && bytes[18] == 40
+            assert (bytes[37] & 6) == 4
         }
     }
 }

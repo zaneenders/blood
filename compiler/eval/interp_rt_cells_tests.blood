@@ -153,6 +153,8 @@ test "BIR VM evaluates TargetOs (u8 and Enum) and TargetLinux accurately for Lin
     assert interp_guest_os("aarch64-pc-windows-msvc") == Option.Some(2u8)
     assert interp_guest_os("wasm32-unknown-unknown") == Option.Some(3u8)
     assert interp_guest_os("wasm32-wasip1") == Option.Some(3u8)
+    assert interp_guest_os("cortex-m33") is .None
+    assert interp_guest_ptr_width("thumbv8m.main-none-eabihf") is .B32
     assert interp_guest_os("not-a-target") is Option.None
 
     // 1. Raw u8 TargetOs + TargetLinux

@@ -783,7 +783,7 @@ pub fn rt_global_decl_for(mode: RtMode, target: LlvmTarget, sym: str, ty: str, s
     // drops the last TLS access at -O0. GNU ld rejects that untyped symbol.
     // Keep the definition hidden and express local binding here with dso_local.
     let vis = rt_visibility(mode)
-    let binding = if storage is .Tls && target_profile(target).obj_format is .Elf && vis == "hidden " {
+    let binding = if target is LlvmTarget.CortexM33 || (storage is .Tls && target_profile(target).obj_format is .Elf && vis == "hidden ") {
         "dso_local "
     } else { vis }
     rt_global_line(mode, target, sym, "external ${binding}", ty, storage, "", align)
@@ -852,7 +852,10 @@ priv fn runtime_decls_at(mode: RtMode, ptr: PtrWidth, target: LlvmTarget) -> Vec
                 // On Darwin an inline job inside `@blood_rt_run_job` can raise an Objective-C
                 // exception, so callers must not see `nounwind` and elide enclosing `invoke` pads.
                 let fn_attrs: str = if target_is_darwin(target) && row.sym == "@blood_rt_run_job" { "" } else { attrs }
-                (UnitRtKind.RuntimeFn, "declare ${rt_visibility(mode)}$ret ${row.sym}($params)${fn_attrs}")
+                // A hidden ELF declaration creates an undefined symbol at -O0 even with no
+                // callers. On M33 only actual references should reach the archive check.
+                let binding = if target is LlvmTarget.CortexM33 { "dso_local " } else { rt_visibility(mode) }
+                (UnitRtKind.RuntimeFn, "declare ${binding}$ret ${row.sym}($params)${fn_attrs}")
             }
         }
         out.push(UnitRtDecl { sym: row.sym.clone(), line, kind })

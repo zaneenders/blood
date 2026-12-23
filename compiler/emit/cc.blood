@@ -69,7 +69,7 @@ priv fn cc_pre_target_flags_resolved(purpose: blood.drive_core.EmitPurpose, targ
             out.push("-fms-runtime-lib=dll")
             out.push("-ffile-compilation-dir=.")
             out.push("-fdebug-compilation-dir=.")
-        } else if pt.is_elf() {
+        } else if pt.is_elf() && pt != blood.drive_core.CORTEX_M33 {
             out.push("-fPIC")
         }
     }
@@ -286,7 +286,7 @@ priv fn native_spec_gate(spec: NativeLinkSpec) fails { NativeFault } {
 pub fn link_spec_for_kind_with_support(spec: NativeLinkSpec, kind: blood.drive_core.LinkKind, target: str, gnu2_supported: bool) -> NativeLinkSpec {
     if !(kind is blood.drive_core.LinkKind.CDylib) || spec.c_sources.len() == 0 { return spec.clone() }
     let Option.Some { value: pt } = cc_target_resolved(target) else { return spec.clone() }
-    if pt.is_windows() || pt.is_wasm() { return spec.clone() }
+    if pt.is_windows() || pt.is_wasm() || pt == blood.drive_core.CORTEX_M33 { return spec.clone() }
     let gnu2 = gnu2_supported && cc_tls_gnu2_needed(kind, target)
     let units = [blood.drive_core.NativeUnitGroup {
         pkg: u.pkg.clone(),

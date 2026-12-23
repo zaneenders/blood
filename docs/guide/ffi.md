@@ -44,9 +44,19 @@ blood build PKG --emit staticlib --target ios-arm64 -o libfoo.a
 blood build app.tick --dev --emit dylib --state-type app.State -o tick.dylib
 ```
 
-- `cdylib`: a C-ABI shared library with its runtime hidden. `staticlib`: a `.a` for Apple arm64 (one per slice) or Linux x86-64/arm64, glibc or musl; not Android. `dylib`: a hot-reload image that uses the runtime of a host built with `--export-rt`.
+- `cdylib` builds a C-ABI shared library with its runtime hidden. `staticlib` builds a `.a` for Apple arm64 (one per slice), Linux x86-64/arm64 (glibc or musl) or Cortex-M33. `dylib` builds a hot-reload image that uses the runtime of a host built with `--export-rt`.
 - Apple targets: `ios-arm64`, `ios-sim-arm64`, `maccatalyst-arm64`, and `tvos`, `visionos` or `watchos` with `-arm64` or `-sim-arm64`. `BLOOD_IOS_SDK`, `BLOOD_XROS_SIMULATOR_SDK` etc. set the SDK path.
-- `--emit-header` roots every `@export`; declares `blood_thread_enter`/`leave`, `blood_last_trap_code`/`msg`, `blood_cdylib_last_trap`; `--rt-prefix NAME` renames them.
+- `--emit-header` roots every `@export`. Hosted builds declare `blood_thread_enter`/`leave`, `blood_last_trap_code`/`msg` and `blood_cdylib_last_trap`. Use `--rt-prefix NAME` to rename them.
+
+## Cortex-M33 (experimental)
+
+```sh
+blood build PKG --target cortex-m33 --emit staticlib --opt z --emit-header board.h -o libboard.a
+```
+
+`thumbv8m.main-none-eabihf` selects the same 32-bit Thumb target. Use Clang with ARM support, `llvm-ar` and `llvm-nm`. Link from your firmware with `-mcpu=cortex-m33 -mthumb -mfpu=fpv5-sp-d16 -mfloat-abi=hard`. The board supplies startup, FPU setup, the linker script, C imports and any compiler builtins. With GNU ld, use `-Wl,--gc-sections,-z,noexecstack` to drop unused sections and mark the ELF stack non-executable.
+
+Export allocation-free functions with scalar or slice arguments and scalar results. By-value C records, OS services, the Blood heap, task runtime and thread-local state are unavailable. Failed arithmetic and bounds checks use a hardware trap. Provide a board fault handler. Only static archives are supported. Leave LTO and sanitizers off.
 
 ## WebAssembly
 

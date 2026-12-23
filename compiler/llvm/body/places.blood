@@ -134,7 +134,7 @@ priv fn staged_const_read_only_place(c: FnCtx, fe: FnEmitter, place: BirPlace) -
 pub fn rt_bounds_trap_idx(mut out: str, mut fe: FnEmitter, idx: str, len: str) {
     if fe.bounds is BoundsPolicy.Unchecked {
         inst_push(mut out, fe, "  unreachable")
-    } else if fe.signal_safe {
+    } else if fe.signal_safe || fe.target is LlvmTarget.CortexM33 {
         emit_ir0(mut out, fe, SIGNAL_TRAP_IR, 0)
     } else if fe.ptr_width is PtrWidth.B32 {
         rt_bounds_trap(mut out, mut fe)

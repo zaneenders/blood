@@ -206,28 +206,36 @@ priv fn emit_cc_flags_for_cpu(purpose: blood.drive_core.EmitPurpose, target: str
     emit_cc_flags_for_resolved(purpose, target, ResolvedCpu.Override { value: cpu_override.clone() }, lto)
 }
 
+/// One fixed ABI for both LLVM shards and native package sources.
+priv const CORTEX_M33_FLAGS: [str; 5] = [
+    "-mcpu=cortex-m33", "-mthumb", "-mfpu=fpv5-sp-d16", "-mfloat-abi=hard",
+    "-ffreestanding",
+]
+
 priv fn emit_cc_flags_for_resolved(purpose: blood.drive_core.EmitPurpose, target: str, resolved: ResolvedCpu, lto: blood.drive_core.LtoMode) -> Vec<str> {
+    // This profile fixes both the core and the FPU. Never inherit a host CPU override.
+    let machine = cc_target_resolved(target)
+    let m33 = machine is .Some(pt) && pt == blood.drive_core.CORTEX_M33
     let wasm = match cc_parsed_target(target) {
         Option.Some { value: pt } => pt.is_wasm()
         Option.None => false
     }
-    let apple = match cc_target_resolved(target) {
+    let apple = match machine {
         Option.Some { value: pt } => blood.drive_core.link_apple_os(pt) is Option.Some
         Option.None => false
     }
     let out: Vec<str> = match purpose {
-        .Test | .Dev => {
-            let v: Vec<str> = ["-O0", "-gline-tables-only"]
-            emit_cc_cpu_flags(target, resolved, mut v)
-            v
+        .Test | .Dev => ["-O0", "-gline-tables-only"]
+        .Release => ["-O3"]
+    }
+    if m33 {
+        for flag in CORTEX_M33_FLAGS { out.push(flag.clone()) }
+    } else {
+        if purpose is .Release {
+            let mode = if wasm && !(lto is .Off) { blood.drive_core.LtoMode.Thin } else { lto }
+            if blood.drive_core.lto_clang_flag(mode) is .Some(flag) { out.push(flag) }
         }
-        .Release => {
-            let v: Vec<str> = ["-O3"]
-            let mode: blood.drive_core.LtoMode = if wasm && !(lto is blood.drive_core.LtoMode.Off) { blood.drive_core.LtoMode.Thin } else { lto }
-            if blood.drive_core.lto_clang_flag(mode) is .Some(flag) { v.push(flag) }
-            emit_cc_cpu_flags(target, resolved, mut v)
-            v
-        }
+        emit_cc_cpu_flags(target, resolved, mut out)
     }
     if wasm {
         for wf in WASM_BASE_FEATURE_FLAGS {
@@ -257,6 +265,7 @@ priv fn cc_cpu_override() -> str {
 pub fn cc_lto_mode_for(cc_path: str, target: str, requested: blood.drive_core.LtoMode, elf_lld: blood.drive_core.LinkLld) -> blood.drive_core.LtoMode {
     if requested is blood.drive_core.LtoMode.Off || !blood.drive_core.link_cc_is_clang(cc_path) { return blood.drive_core.LtoMode.Off }
     let Option.Some { value: pt } = cc_target_resolved(target) else { return blood.drive_core.LtoMode.Off }
+    if pt == blood.drive_core.CORTEX_M33 { return blood.drive_core.LtoMode.Off }
     match pt.obj_format() {
         compiler.ObjFormat.Wasm => blood.drive_core.LtoMode.Thin
         compiler.ObjFormat.MachO | compiler.ObjFormat.Coff => requested

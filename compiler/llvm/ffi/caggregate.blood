@@ -58,6 +58,7 @@ pub fn c_aggregate_abi_with(m: BirModule, mut memo: EmitMemo, abi: CAbi, def: u3
         CAbi.Aapcs64 => aapcs_agg(m, mut memo.abi, def, l, hfa, aapcs_align)
         CAbi.SysV64 => sysv_agg(m, mut memo.abi, def, tname, l)
         CAbi.Win64 => win64_agg(l)
+        CAbi.Aapcs32Vfp => fail BodyGap { reason: "Cortex-M33 does not support by-value C records yet. Pass scalar fields or a pointer." }
         CAbi.Wasm32 => wasm32_agg(m, mut memo.abi, def, tname, l, is_struct)
     }
 }

@@ -280,7 +280,7 @@ priv fn emit_unit_body_in(input: UnitInput, move f: BirFunction, m: BirModule, m
         let wasm_internal = is_internal_export_sym(c_name)
         if !(wasm_internal && ((input.function.target_mask.to_u64() >> target_os_tag(target).to_u64()) & 1u64) == 0u64) {
             let fn_sym = memo_fn_symbol(m, e.memo, run.ctx.f.def)?
-            let need = unit_export_need(input, run.ctx.f, c_name)?
+            let need = unit_export_need(input, run.ctx.f, c_name, target)?
             let wrap_ir = if need is ExportFrameNeed.Full && input.steps is StepCount.Off && input.leaves.len() == 0 && input.rt_mode is RtMode.Program && !input.apple_objc { emit_export_wrapper(m, mut e, target, run.ctx.f, run.ctx.abi, fn_sym, input.self_sym.unit_name, c_name)? } else { emit_export_wrapper_frame_at(m, mut e, target, run.ctx.f, run.ctx.abi, fn_sym, input.self_sym.unit_name, c_name, input.steps, input.leaves, input.rt_mode, need, input.apple_objc)? }
             // The wrapper is its own function: a boundary check it emits (`tramp_nonnull`, an enum tag
             // range, a slice extent, a disjoint-region promise) is the export's trap even when the
@@ -672,8 +672,8 @@ priv fn finish_fn_unit_in(input: UnitInput, m: BirModule, mut e: Emit, mut parts
             collect_unit_c_decls_isa(m, target, input.simd_isa, target_has_dotprod(target, input.target_attrs), input.target_attrs, parts.ops, mut e.memo, input.monotonic_contracts)?
         }
     } else { base_unit_c_decls_for(target) }
-    // Every trap a `signal_safe` body or entry raises is [[SIGNAL_TRAP_IR]].
-    if input.function.signal_safe { c_decls.push(c_decl("llvm.trap", DECL_TRAP)); sort_and_dedup(mut c_decls)? }
+    // Signal-safe and Cortex-M33 bodies and entries can raise [[SIGNAL_TRAP_IR]].
+    if input.function.signal_safe || target is LlvmTarget.CortexM33 { c_decls.push(c_decl("llvm.trap", DECL_TRAP)); sort_and_dedup(mut c_decls)? }
     push_unit_callee_decl_rows(mut c_decls, m, mut e.memo, parts.refs.callees, input.function.def, parts.leaf_defs)?
     if parts.refs.consts.len() > 0u64 {
         let use_idx = m.consts.len() > DEDUP_SET_THRESHOLD

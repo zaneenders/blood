@@ -552,9 +552,17 @@ priv enum ExportFrameNeed { Full, FrameOnly, Lean }
 /// async-signal-safe, as with any C handler. A body or transitive callee touching the frame cone
 /// (`uses_frame_cone`), or any non-`Off` step count (`StepCount.Shared` / `StepCount.Own`),
 /// needs at least `FrameOnly`; only `uses_arena_cone` promotes it to `Full`.
-priv fn unit_export_need(input: UnitInput, f: BirFunction, c_name: str) -> ExportFrameNeed fails { BodyGap } {
+priv fn unit_export_need(input: UnitInput, f: BirFunction, c_name: str, target: LlvmTarget) -> ExportFrameNeed fails { BodyGap } {
     if f.signal_safe {
         if f.uses_arena || (f.budget is Option.Some) || !(input.steps is StepCount.Off) { fail BodyGap { reason: "@c_fn(\"$c_name\", signal_safe: true) opens the arena or runs under a budget, which a signal handler cannot set up" } }
+        return ExportFrameNeed.Lean
+    }
+    // A foreign call conservatively marks the hosted frame cone. Board functions have
+    // no Blood thread to register or arena to restore, including when they call into C.
+    if target is LlvmTarget.CortexM33 {
+        if f.uses_arena || f.budget is .Some || !(input.steps is .Off) {
+            fail BodyGap { reason: "Cortex-M33 export $c_name requires an arena or runtime budget" }
+        }
         return ExportFrameNeed.Lean
     }
     if input.uses_arena_cone { ExportFrameNeed.Full } else if input.uses_frame_cone || !(input.steps is StepCount.Off) { ExportFrameNeed.FrameOnly } else { ExportFrameNeed.Lean }
