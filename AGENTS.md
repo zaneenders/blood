@@ -4,6 +4,8 @@ Self-hosting systems language written in Blood (native host bindings where neede
 
 ## Route
 
+- **Embedded branch:** read [downstream maintenance](docs/downstream.md) before changing the release pin, Thumb-2 patches, MMIO API, or bootstrap order.
+
 - **Write Blood (syntax, idioms, CLI, stdlib & `pkg/`):** [skills/blood/SKILL.md](skills/blood/SKILL.md)
 - **Compiler/stdlib/pkg workflow:** [docs/compiler-workflow.md](docs/compiler-workflow.md)
 - **Style, naming, UI & build DSLs:** [Blood style guide](docs/blood-style.md) (packages, visibility, tests, [build DSLs](docs/blood-style.md#build-dsls-from-ordinary-functions), lint), [Blood Lexicon](docs/lexicon.md) (naming, folders), [native and terminal UI](docs/guide/ui.md).

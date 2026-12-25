@@ -231,14 +231,15 @@ pub enum BirOp {
     /// `addr != 0` in LLVM address space 0 without `null_pointer_is_valid` (deferred to bare-metal
     /// target support), and the loaded bits are initialized and defined (no per-instruction
     /// `!noundef`, `!range`, or alias metadata and no `freeze` are emitted while function parameter
-    /// and return signatures carry `noundef`). On `wasm32`, `inttoptr i64` truncates addresses
+    /// and return signatures carry `noundef`). On wasm32 and Cortex-M33, addresses truncate
     /// above `0xffff_ffff`. LLVM may still pick a memory-operand `testl`, `cmpl`, or `addl` on
-    /// x86-64 (refused by a `mov`-only SEV-ES or TDX decoder). Direct backends report an op gap and
-    /// fall back to LLVM unless `--no-fallback` (or `BLOOD_DEV_STRICT=1`) refuses fallback.
+    /// x86-64 (refused by a `mov`-only SEV-ES or TDX decoder). Direct x86-64 and AArch64 backends
+    /// fall back to LLVM unless strict. Native Thumb-2 emits a single byte, halfword or word
+    /// access and refuses u64.
     VolatileLoad { @compiler.BirIds(role: "reg", access: "def") dst: u32, @compiler.BirIds(role: "reg", access: "read") addr: u32, width: AtomWidth },
     /// One exact-width volatile store of an unsigned scalar `val` to `addr`, with the same ordering
     /// and caller preconditions (alignment, non-zero in address space 0, initialized/defined bits,
-    /// `wasm32` 32-bit truncation, and direct-codegen fallback vs `--no-fallback`) as `VolatileLoad`.
+    /// target address width and backend restrictions) as `VolatileLoad`.
     VolatileStore { @compiler.BirIds(role: "reg", access: "read") addr: u32, @compiler.BirIds(role: "reg", access: "read") val: u32, width: AtomWidth },
 }
 
