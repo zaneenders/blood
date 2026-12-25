@@ -149,6 +149,29 @@ priv fn instruction(mut image: Image, frame: Frame, op: compiler.BirOp, refs: Ve
             }
             literal(mut image.text, frame.regs[dst.to_u64()], bits)
         }
+        // The address arrives as u64. Only r2 (the low word) addresses memory on M33.
+        .VolatileLoad { dst, addr, width } => {
+            let opcode: u16 = match width {
+                .U8 => 0x7810 // ldrb r0,[r2]
+                .U16 => 0x8810 // ldrh r0,[r2]
+                .U32 => 0x6810 // ldr r0,[r2]
+                .U64 => fail Refusal { reason: "64-bit volatile load would split on Cortex-M33" }
+            }
+            load(mut image.text, 2, frame.regs[addr.to_u64()])
+            image.text.push_u16_le(opcode)
+            save(mut image.text, frame.regs[dst.to_u64()], 0)
+        }
+        .VolatileStore { addr, val, width } => {
+            let opcode: u16 = match width {
+                .U8 => 0x7010 // strb r0,[r2]
+                .U16 => 0x8010 // strh r0,[r2]
+                .U32 => 0x6010 // str r0,[r2]
+                .U64 => fail Refusal { reason: "64-bit volatile store would split on Cortex-M33" }
+            }
+            load(mut image.text, 2, frame.regs[addr.to_u64()])
+            load(mut image.text, 0, frame.regs[val.to_u64()])
+            image.text.push_u16_le(opcode)
+        }
         .LoadConstDef { dst, def_hash } => {
             let hash = reference(refs, def_hash)?
             let bits = constants.get_cloned(hash) ?? fail Refusal { reason: "expected an integer or boolean constant" }

@@ -58,3 +58,32 @@ test "Thumb-2 static archive indexes public symbols and relocates Thumb calls" {
     assert std.bytes.load_u32_le(data, syms + 3 * 16 + 4) == 3
     assert std.bytes.load_u32_le(data, syms + 4 * 16 + 4) == 11
 }
+
+test "Thumb-2 volatile accesses keep repeats and refuse split doublewords" {
+    let frame = Frame { regs: [
+        Place { word: 0, kind: .Int(.U64) },
+        Place { word: 2, kind: .Int(.U8) },
+        Place { word: 3, kind: .Int(.U16) },
+        Place { word: 4, kind: .Int(.U32) },
+    ] }
+    let units = Map.new<blood.Hash, u64>()
+    let widths: Vec<compiler.AtomWidth> = [.U8, .U16, .U32]
+    let loads: Vec<u16> = [0x7810, 0x8810, 0x6810]
+    let stores: Vec<u16> = [0x7010, 0x8010, 0x6010]
+    for i in 0..widths.len() {
+        let image = Image {}
+        for _ in 0..2 {
+            let start = image.text.len()
+            instruction(mut image, frame, .VolatileLoad { addr: 0, dst: i.to_u32() + 1, width: widths[i] }, [], units, units)?
+            assert std.bytes.load_u16_le(image.text.view_of(), start + 4) == loads[i]
+            instruction(mut image, frame, .VolatileStore { addr: 0, val: i.to_u32() + 1, width: widths[i] }, [], units, units)?
+            assert std.bytes.load_u16_le(image.text.view_of(), image.text.len() - 2) == stores[i]
+        }
+    }
+    let image = Image {}
+    let bad: Vec<compiler.BirOp> = [.VolatileLoad { addr: 0, dst: 0, width: .U64 }, .VolatileStore { addr: 0, val: 0, width: .U64 }]
+    for op in bad {
+        assert try { instruction(mut image, frame, op, [], units, units)?; false } catch { Refusal { .. } => true }
+        assert image.text.len() == 0
+    }
+}
