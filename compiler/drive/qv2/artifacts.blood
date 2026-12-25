@@ -1072,7 +1072,8 @@ fn qv2_artifacts(
     // into the provider directory, which cannot outlive the disposable scratch dir.
     let native = !cold_oracle && !(env.cmd is .Build { strip_blame: true, .. }) && qv2_native(env.cmd, triple)
     let no_fallback = env.cmd is .Build { no_fallback: true, .. }
-    if no_fallback && !native {
+    let thumb2 = qv2_thumb2_requested(env.cmd, triple)?
+    if no_fallback && !native && !thumb2 {
         fail HostRefusal { text: "native dev backend refused for this build (--no-fallback): target $triple, selected build flags, cold-oracle mode, or BLOOD_DEV_BACKEND require the LLVM backend" }
     }
     for ri in 0..env.roots.len() {
@@ -1245,10 +1246,15 @@ fn qv2_artifacts(
             }
             Option.None => Option.None
         }
-        let built = V2Root { product: root.product, name: root.name.clone(), native: native_spec, path: root.path.clone() }
         let export_symbols: Option<Vec<str>> = if blood.drive_core.link_is_library(env.shape.kind) {
             Option.Some { value: qv2_export_symbols(mut cs, env.shape.exports)? }
         } else { Option.None }
+        if thumb2 {
+            let names = export_symbols ?? fail HostRefusal { text: "Thumb-2 requires a static library" }
+            blood.drive_core.advance_span(mut prof, mut phase, .Emit)
+            return qv2_thumb2_archive(library, native_spec, names, root.name, out, header)?
+        }
+        let built = V2Root { product: root.product, name: root.name.clone(), native: native_spec, path: root.path.clone() }
         blood.drive_core.advance_span(mut prof, mut phase, .NominalLabels)
         let raw_labels = prof_nominal_raw(prof_nominal_defs_from_session(mut cs, library), library)
         let nominal_labels = try { prof_nominal_canonical(library, raw_labels)? } catch {

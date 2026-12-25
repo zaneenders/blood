@@ -628,7 +628,7 @@ test "failed StrEq check on long strings reports the shared first-diff window in
     }
 }
 
-test "eval_verdict_deadline maps target_os_tag(Wasm32Unknown) to PtrWidth.B32" {
+test "eval_verdict_deadline selects 32-bit pointers on Wasm32 and Cortex-M33" {
     let wasm_os = compiler.target_os_tag(compiler.LlvmTarget.Wasm32Unknown)
     assert wasm_os == 3u8
     let ops: Vec<compiler.BirOp> = [
@@ -643,6 +643,8 @@ test "eval_verdict_deadline maps target_os_tag(Wasm32Unknown) to PtrWidth.B32" {
     m.types.push(compiler.BirTypeNode.View { elem: 0 })
     m.types.push(compiler.BirTypeNode.Unit)
     assert eval_test_fn(m, 0, [], Budget { max_steps: 64 }, Option<u8>.Some(wasm_os)) is TestVerdict.Pass { .. }
+    let m33 = compiler.target_os_tag(compiler.LlvmTarget.CortexM33)
+    assert eval_test_fn(m, 0, [], Budget { max_steps: 64 }, .Some(m33)) is TestVerdict.Pass { .. }
     assert eval_test_fn(m, 0, [], Budget { max_steps: 64 }, Option<u8>.Some(compiler.target_os_tag(compiler.LlvmTarget.X86_64Linux))) is TestVerdict.Fail { kind: compiler.BirTrapKind.AssertionFailed, .. }
     assert eval_test_fn(m, 0, [], Budget { max_steps: 64 }, Option<u8>.None) is TestVerdict.Fail { kind: compiler.BirTrapKind.AssertionFailed, .. }
 }

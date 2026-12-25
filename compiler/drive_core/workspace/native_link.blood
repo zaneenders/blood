@@ -199,7 +199,7 @@ priv fn FfiSpec.os_section(ffi: FfiSpec, os: compiler.TargetOsKind) -> Option<vi
         | .Tvos | .TvosSimulator
         | .VisionOs | .VisionOsSimulator
         | .WatchOs | .WatchOsSimulator
-        | .Android | .Wasi | .Unknown => .None
+        | .Android | .Wasi | .Unknown | .BareMetal => .None
     }
 }
 

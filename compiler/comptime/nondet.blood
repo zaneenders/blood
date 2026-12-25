@@ -6,6 +6,7 @@ namespace blood.comptime
 priv fn nondet_op(op: compiler.BirOp) -> Option<str> {
     match op {
         .BufPushWithinCap => .Some("op BufPushWithinCap: capacity-dependent push is not deterministic at comptime"),
+        .VolatileLoad | .VolatileStore => .Some("op ${compiler.bir_op_name(op)}: device memory is not reachable at comptime"),
         .CpuHas => .Some("op CpuHas: runtime CPU feature probe is not deterministic at comptime"),
         _ => .None,
     }

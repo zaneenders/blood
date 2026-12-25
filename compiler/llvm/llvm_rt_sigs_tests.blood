@@ -1148,6 +1148,8 @@ test "scan_unit_rt_needs covers Atomic, AtomicAddr, SwapPlaces, MakeStackFn, and
     for op in [
         BirOp.CellLoad { dst: 0, addr: 0 },
         BirOp.CellStore { addr: 0, val: 0 },
+        .VolatileLoad { dst: 0, addr: 0, width: .U64 },
+        .VolatileStore { addr: 0, val: 0, width: .U64 },
         BirOp.AtomicFence { order: 0 },
         BirOp.MakeStackFn { dst: 0, code: 0, captures: [] },
         BirOp.MakeStackFn { dst: 0, code: 0, captures: [BirCallArg.ByValue { reg: 0, convention: ParamConvention.Read }] },
@@ -1262,8 +1264,8 @@ priv fn has_emit_row_text(rows: Vec<EmitRow>, key: str, want: str) -> bool {
     } else { false }
 }
 
-test "base_unit_c_decls_for matches canonical C_RT_SIGS and DECL_* across all 18 targets" {
-    assert TARGET_PROFILES.len == 18u64
+test "base_unit_c_decls_for matches canonical C_RT_SIGS and DECL_* across all 19 targets" {
+    assert TARGET_PROFILES.len == 19u64
     let common_c: Vec<str> = ["printf", "fflush", "_exit", "malloc", "free", "memcmp", "strcmp", "strtoll", "strtoull", "strtod"]
     let posix_c: Vec<str> = ["dprintf", "dup2", "posix_memalign"]
     let rebuilt: Vec<EmitRow> = Vec.with_capacity(23u64)

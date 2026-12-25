@@ -164,6 +164,9 @@ pub fn push_lane_decls(m: BirModule, ty: u32, op: BirBinOp, mut set: Vec<EmitRow
 }
 
 pub fn collect_ccall_decls(m: BirModule, mut memo: EmitMemo, target: LlvmTarget, sig: CSignature, mut set: Vec<EmitRow>) fails { BodyGap } {
+    if sig.errno && target_profile(target).errno is .Absent {
+        fail BodyGap { reason: "Cortex-M33 has no thread errno. Return a scalar status from the board function." }
+    }
     match sig.ret {
         CRet.NullableCStr => set.push(c_decl("llvm.memset.p0.i64", DECL_MEMSET))
         CRet.Handle { nullable } => if nullable { set.push(c_decl("llvm.memset.p0.i64", DECL_MEMSET)) }

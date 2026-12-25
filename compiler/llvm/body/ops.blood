@@ -77,18 +77,12 @@ pub fn emitter_alloc_site(mut fe: FnEmitter) -> str {
     emitter_site(mut fe, pos_origin(fe))
 }
 
-/// A `signal_safe` body's or C entry's every trap: the hardware trap, which reads no thread
-/// state, formats nothing and never unwinds through the C frames a signal interrupted.
+/// Signal-safe entries and Cortex-M33 use a hardware trap without reading thread state,
+/// formatting a diagnostic or unwinding through foreign frames.
 pub const SIGNAL_TRAP_IR: str = "  call void @llvm.trap()\n  unreachable\n"
 
-/// One trap's IR: the runtime's `@__blood_trap_<kind>(site)` (it records the trap and unwinds to
-/// the thread's boundary), or [[SIGNAL_TRAP_IR]] in a `signal_safe` body or entry.
-pub fn trap_ir(signal_safe: bool, kind: str, site: str) -> str {
-    if signal_safe { SIGNAL_TRAP_IR } else { "  call void @__blood_trap_$kind(ptr $site) #1\n  unreachable\n" }
-}
-
 pub fn inst_trap(mut out: str, mut fe: FnEmitter, kind: str) {
-    if fe.signal_safe {
+    if fe.signal_safe || fe.target is LlvmTarget.CortexM33 {
         inst_push(mut out, fe, "  call void @llvm.trap()")
         inst_push(mut out, fe, "  unreachable")
         return

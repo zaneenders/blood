@@ -104,7 +104,10 @@ pub fn deriver_build_wire(units: Vec<blood.link.LinkUnit>, all: blood.Sigs, cons
 /// nothing written as wire, nothing read back.
 priv fn deriver_link_stub(units: Vec<blood.link.LinkUnit>, all: blood.Sigs, consts: Vec<blood.Baked>, inits: Vec<blood.link.ConstInit>, rt: Vec<blood.link.RtBinding>, target: str, entry: Option<blood.Hash>, item: str) -> blood.link.LinkedBir fails { ExpandFault } {
     let sorted = deriver_sort_units(units)
-    let l = try { blood.link.link_bir_named(sorted, all, consts, inits, rt, target, compiler.EntryAbi.Library, entry, blood.link.LinearPolicy.AllowWithProof, blood.link.UnitFaults.Refuse)? } catch {
+    // The VM executes allocation and string operations in the compiler. The
+    // resulting data and derived code still have to pass the firmware link.
+    let policy = if compiler.target_from_triple(target) is .Some(.CortexM33) { blood.link.UnitFaults.Interpreted } else { blood.link.UnitFaults.Refuse }
+    let l = try { blood.link.link_bir_named(sorted, all, consts, inits, rt, target, compiler.EntryAbi.Library, entry, blood.link.LinearPolicy.AllowWithProof, policy)? } catch {
         blood.Unsupported { feature, site } => fail ExpandFault { item: item.clone(), why: ExpandWhy.Unsupported { gap: blood.Unsupported { feature, site } } }
         std.Malformed { at } => fail ExpandFault { item: item.clone(), why: ExpandWhy.EvalGap { what: "malformed deriver BIR at $at" } }
         compiler.InvalidBir { .. } => fail ExpandFault { item: item.clone(), why: ExpandWhy.EvalGap { what: "invalid deriver BIR" } }

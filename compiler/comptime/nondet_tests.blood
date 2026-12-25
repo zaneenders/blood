@@ -299,3 +299,8 @@ test "reject_derive_nondet rejects reachable CpuHas and BufPushWithinCap" {
     }
     assert_derive_nondet_rejected(m_dup_large, "CpuHas")
 }
+
+test "volatile device reads and writes are forbidden at compile time" {
+    assert nondet_op(.VolatileLoad { dst: 1, addr: 0, width: .U32 }) is .Some
+    assert nondet_op(.VolatileStore { addr: 0, val: 1, width: .U32 }) is .Some
+}

@@ -1,0 +1,30 @@
+/// Exact-width volatile device accesses. The caller must supply a nonzero,
+/// naturally aligned address that fits the target pointer and permits this
+/// access direction and width. Reads must yield defined bits. Volatile orders
+/// only other volatile accesses. It supplies neither a fence nor atomicity.
+/// Cortex-M33 rejects 64-bit accesses because they would split.
+namespace std.mmio
+
+/// Read one 8-bit register under the device access contract.
+pub fn read_u8(addr: u64) -> u8 needs { std.Unsafe } = @intrinsic("volatile_load_at");
+
+/// Write one 8-bit register under the device access contract.
+pub fn write_u8(addr: u64, value: u8) needs { std.Unsafe } = @intrinsic("volatile_store_at");
+
+/// Read one 16-bit register under the device access contract.
+pub fn read_u16(addr: u64) -> u16 needs { std.Unsafe } = @intrinsic("volatile_load_at");
+
+/// Write one 16-bit register under the device access contract.
+pub fn write_u16(addr: u64, value: u16) needs { std.Unsafe } = @intrinsic("volatile_store_at");
+
+/// Read one 32-bit register under the device access contract.
+pub fn read_u32(addr: u64) -> u32 needs { std.Unsafe } = @intrinsic("volatile_load_at");
+
+/// Write one 32-bit register under the device access contract.
+pub fn write_u32(addr: u64, value: u32) needs { std.Unsafe } = @intrinsic("volatile_store_at");
+
+/// Read one 64-bit register under the device access contract.
+pub fn read_u64(addr: u64) -> u64 needs { std.Unsafe } = @intrinsic("volatile_load_at");
+
+/// Write one 64-bit register under the device access contract.
+pub fn write_u64(addr: u64, value: u64) needs { std.Unsafe } = @intrinsic("volatile_store_at");

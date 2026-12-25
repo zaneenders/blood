@@ -1,0 +1,190 @@
+namespace blood.thumb2
+
+/// One .text section, in closed-unit order. Local calls use the unit ordinal,
+/// external calls use the exact C spelling. All offsets are byte offsets.
+priv struct Function {
+    pub export: Option<str>
+    pub start: u32
+    pub size: u32
+}
+
+priv enum Callee { Local { index: u64 }, External { name: str } }
+priv struct Call { pub offset: u32, pub callee: Callee }
+priv struct Image {
+    pub text: Vec<u8> = []
+    pub functions: Vec<Function> = []
+    pub calls: Vec<Call> = []
+}
+
+pub struct Refusal { pub reason: str }
+
+priv fn add_string(mut strings: Vec<u8>, s: str) -> u32 {
+    let offset = strings.len().to_u32()
+    strings.push_str(s)
+    strings.push(0)
+    offset
+}
+
+priv fn symbol(mut syms: Vec<u8>, name: u32, value: u32, size: u32, info: u8, section: u16) -> u32 {
+    let index = (syms.len() / 16).to_u32()
+    syms.push_u32_le(name)
+    syms.push_u32_le(value)
+    syms.push_u32_le(size)
+    syms.push(info)
+    syms.push(0)
+    syms.push_u16_le(section)
+    index
+}
+
+/// File-wide AEABI attributes for Cortex-M33, Thumb, hard-float procedure calls.
+/// Tag_File includes the five-byte tag/length header. The enclosing vendor
+/// subsection includes its own length and the nul-terminated vendor name.
+priv fn attributes() -> Vec<u8> {
+    let tags: Vec<u8> = [
+        6, 17, 7, 77, 9, 3,  // Armv8-M Mainline, M profile, Thumb
+        10, 8, 24, 1, 25, 1, // FPv5-D16, 8-byte stack alignment
+        27, 1, 28, 1,        // single precision, VFP register arguments
+    ]
+    let file_size = tags.len().to_u32() + 5
+    let attrs: Vec<u8> = [65]
+    attrs.push_u32_le(file_size + 10)
+    attrs.push_str("aeabi")
+    attrs.push(0)
+    attrs.push(1)
+    attrs.push_u32_le(file_size)
+    attrs.append_copy(tags)
+    attrs
+}
+
+@derive(Copy)
+priv struct Section {
+    pub name: u32
+    pub kind: u32
+    pub flags: u32 = 0
+    pub link: u32 = 0
+    pub info: u32 = 0
+    pub align: u32 = 1
+    pub stride: u32 = 0
+}
+
+/// ELF32 little-endian, EABI version 5, ET_REL, EM_ARM. The section and
+/// symbol names share one string table. Offsets start after the 52-byte header.
+priv fn section(mut body: Vec<u8>, mut headers: Vec<u8>, s: Section, data: Vec<u8>) {
+    while body.len() % s.align.to_u64() != 0 { body.push(0) }
+    for field in [s.name, s.kind, s.flags, 0u32, 52u32 + body.len().to_u32(),
+                  data.len().to_u32(), s.link, s.info, s.align, s.stride] {
+        headers.push_u32_le(field)
+    }
+    body.append_copy(data)
+}
+
+priv fn elf(text: Vec<u8>, rel: Vec<u8>, syms: Vec<u8>, first_global: u32, move strings: Vec<u8>) -> Vec<u8> {
+    let body: Vec<u8> = []
+    let headers = Vec.filled<u8>(40, 0)
+    section(mut body, mut headers, Section {
+        name: add_string(mut strings, ".text"), kind: 1, flags: 6, align: 4,
+    }, text)
+    section(mut body, mut headers, Section {
+        name: add_string(mut strings, ".rel.text"), kind: 9, flags: 64, link: 5, info: 1, align: 4, stride: 8,
+    }, rel)
+    section(mut body, mut headers, Section {
+        name: add_string(mut strings, ".ARM.attributes"), kind: 0x70000003,
+    }, attributes())
+    section(mut body, mut headers, Section {
+        name: add_string(mut strings, ".note.GNU-stack"), kind: 1,
+    }, [])
+    section(mut body, mut headers, Section {
+        name: add_string(mut strings, ".symtab"), kind: 2, link: 6, info: first_global, align: 4, stride: 16,
+    }, syms)
+    let strtab = add_string(mut strings, ".strtab")
+    section(mut body, mut headers, Section { name: strtab, kind: 3 }, strings)
+    while body.len() % 4 != 0 { body.push(0) }
+
+    let obj: Vec<u8> = [127, 69, 76, 70, 1, 1, 1]
+    obj.resize_u8(16, 0)
+    obj.push_u16_le(1)
+    obj.push_u16_le(40)
+    obj.push_u32_le(1)
+    obj.push_u32_le(0)
+    obj.push_u32_le(0)
+    obj.push_u32_le(52 + body.len().to_u32())
+    obj.push_u32_le(0x05000000)
+    for field in [52u16, 0u16, 0u16, 40u16, 7u16, 6u16] { obj.push_u16_le(field) }
+    obj.append_move(move body)
+    obj.append_move(move headers)
+    obj
+}
+
+/// A deterministic SysV archive. The big-endian index maps every public
+/// definition to the same object header, including its even-byte alignment.
+priv fn archive_member(mut out: Vec<u8>, name: str, bytes: Vec<u8>) {
+    let start = out.len()
+    out.push_str(name)
+    out.resize_u8(start + 16, 32)
+    out.push_str("0           0     0     644     ")
+    out.push_u64(bytes.len())
+    out.resize_u8(start + 58, 32)
+    out.push_str("`\n")
+    out.append_copy(bytes)
+    if out.len() % 2 != 0 { out.push(10) }
+}
+
+priv fn archive(obj: Vec<u8>, exports: Vec<str>) -> Vec<u8> {
+    let names: Vec<u8> = []
+    for name in exports { let _ = add_string(mut names, name) }
+    if names.len() % 2 != 0 { names.push(0) }
+    let member = (8 + 60 + 4 + 4 * exports.len() + names.len()).to_u32()
+    let index: Vec<u8> = []
+    index.push_u32_be(exports.len().to_u32())
+    for _ in exports { index.push_u32_be(member) }
+    index.append_move(move names)
+    let result: Vec<u8> = []
+    result.push_str("!<arch>\n")
+    archive_member(mut result, "/", index)
+    archive_member(mut result, "thumb2.o/", obj)
+    result
+}
+
+priv fn static_library(image: Image) -> Vec<u8> fails { Refusal } {
+    let strings: Vec<u8> = [0]
+    let syms = Vec.filled<u8>(16, 0)
+    let rel: Vec<u8> = []
+    let exports: Vec<str> = []
+    let publics = Map.new<str, u32>()
+    let ids = Vec.filled<u32>(image.functions.len(), 0)
+    // The mapping symbol marks Thumb code. STT_FUNC entries have bit zero set.
+    let _ = symbol(mut syms, add_string(mut strings, r#"$t"#), 0, 0, 0, 1)
+    for i in 0..image.functions.len() {
+        let f = image.functions[i]
+        if f.export is .None {
+            ids[i] = symbol(mut syms, add_string(mut strings, "blood.local.$i"), f.start | 1, f.size, 2, 1)
+        }
+    }
+    let first_global = (syms.len() / 16).to_u32()
+    for i in 0..image.functions.len() {
+        let f = image.functions[i]
+        if f.export is .Some(name) {
+            if publics.contains(name) { fail Refusal { reason: "duplicate export $name" } }
+            ids[i] = symbol(mut syms, add_string(mut strings, name), f.start | 1, f.size, 18, 1)
+            publics.insert(name.clone(), ids[i])
+            exports.push(name.clone())
+        }
+    }
+    if exports.len() == 0 { fail Refusal { reason: "expected at least one @export function" } }
+    for call in image.calls {
+        let id = match call.callee {
+            .Local { index } => ids[index]
+            .External { name } => {
+                if !publics.contains(name) {
+                    let next = symbol(mut syms, add_string(mut strings, name), 0, 0, 16, 0)
+                    publics.insert(name.clone(), next)
+                }
+                publics.get_cloned(name) ?? fail Refusal { reason: "missing symbol $name" }
+            }
+        }
+        if id > 0xffffff { fail Refusal { reason: "too many ELF32 symbols" } }
+        rel.push_u32_le(call.offset)
+        rel.push_u32_le((id << 8) | 10) // R_ARM_THM_CALL, implicit addend -4
+    }
+    archive(elf(image.text, rel, syms, first_global, move strings), exports)
+}

@@ -448,3 +448,28 @@ test "const_reject_linear_thunks handles multi-thunk batches when moving env on 
     let .Err(e_cell_last) = (try const_reject_linear_thunks(all, [c_ok, c_ok, c_cell], [req_ok.clone(), req_ok, req_cell])) else { assert false; return }
     assert e_cell_last.why is ExpandWhy.EvalGap { what } && what.contains("interior mutability")
 }
+
+test "Cortex-M33 excludes hosted runtime roots from constant evaluation, instances and link inputs" {
+    let req = cutoff_request()
+    let board = CloseTarget {
+        triple: "thumbv8m.main-unknown-none-eabihf"
+        exports: [blood_core.DefId { hi: 7, lo: 9 }]
+    }
+    let key = close_target_key()
+    req.parameters.insert(key, blood_core.packed(board))
+    let empty = copy_parameters(req)?
+    let catalog = CloseTarget {
+        runtime: [RuntimeRoot { name: blood.link.RT_CLOCK, id: blood_core.DefId { hi: 7, lo: 1 } }]
+        ..board
+    }
+    req.parameters.insert(key, blood_core.packed(catalog))
+    let pinned = copy_parameters(req)?
+    for k in [key, runtime_target_key(), instance_target_key()] {
+        let actual = pinned.get_cloned(k) ?? fail NotFound {}
+        assert empty.get_cloned(k) == .Some(actual)
+    }
+    let raw = pinned.get_cloned(host_triple_key()) ?? fail NotFound {}
+    let host = decode_answer<HostTriple>(raw.view_of())?
+    assert host.os is .BareMetal && host.ptr_width is .B32 && host.arch is .ThumbV8MMain
+    assert req.parameters.get_cloned(key) == .Some(blood_core.packed(catalog))
+}

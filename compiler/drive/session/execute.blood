@@ -607,7 +607,7 @@ priv fn qv2_run_in_resident_body(mut daemon: Option<DaemonState>, raw_inv: CliIn
     let db = inv.db.clone()
     let branch = inv.branch.clone()
     // An IR seed needs a valid target and SDK, but never asks the host linker for an image.
-    if cmd is .Build { kind, out, emit_header, emit_ir, .. } {
+    if cmd is .Build { kind, out, emit_header, emit_ir, rt_prefix, sanitizer, lto, .. } {
         let triple = qv2_target_triple(cmd)
         // Refuse a header that aliases the library before any store or receipt work can run.
         let refusal = if emit_ir {
@@ -624,6 +624,11 @@ priv fn qv2_run_in_resident_body(mut daemon: Option<DaemonState>, raw_inv: CliIn
             .Ok(parsed) => parsed
             .Err(blood.drive_core.TargetInvalid.Unrecognized { text }) => {
                 return qv2_host_refused(HostRefusal { text: blood.drive_core.unrecognized_target_message(text) }, fmt, 1u8)
+            }
+        }
+        if pt == blood.drive_core.CORTEX_M33 {
+            if emit_ir || rt_prefix != "" || !(sanitizer is .None) || lto is .Some(.Thin) || lto is .Some(.Full) {
+                return qv2_host_refused(HostRefusal { text: "Cortex-M33 requires --emit staticlib without runtime prefixes, sanitizers or LTO." }, fmt, 1u8)
             }
         }
         if blood.drive_core.link_is_apple_app(pt) && blood.drive_core.apple_sdk_path(pt) is Option.None {

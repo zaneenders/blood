@@ -1,0 +1,28 @@
+namespace blood.drive
+
+/// Keep the existing LLVM route for mixed-language archives. A strict dev
+/// build requests the freestanding Thumb-2 emitter and cannot fall back.
+priv fn qv2_thumb2_requested(cmd: Command, triple: str) -> bool fails { HostRefusal } {
+    if triple != blood.drive_core.CORTEX_M33.triple() { return false }
+    let .Build { dev: true, kind: .StaticLib, no_fallback: true, opt, symbols, .. } = cmd else { return false }
+    if symbols || (opt is .Some(level) && blood.drive_core.opt_level_is_optimized(level)) {
+        fail HostRefusal { text: "Native Thumb-2 requires an unoptimized dev build without --symbols." }
+    }
+    true
+}
+
+priv fn qv2_thumb2_archive(prog: blood.query.ClosedBundle, native: blood.emit.NativeLinkSpec, names: Vec<str>, name: str, out: str, header: Option<(str, str)>) -> Artifacts needs { std.sys.Fs } fails { HostRefusal } {
+    let inputs = native.inputs
+    if native.c_sources.len() != 0 || native.units.len() != 0 || native.c_flags.len() != 0 || native.include_dirs.len() != 0 ||
+        inputs.native_objs.len() != 0 || inputs.libs.len() != 0 || inputs.lib_dirs.len() != 0 || inputs.frameworks.len() != 0 || inputs.ld_flags.len() != 0 {
+        fail HostRefusal { text: "Thumb-2 requires a Blood-only archive. Compile and link native inputs in the board build." }
+    }
+    let archive = try { blood.thumb2.emit_archive(prog, names)? } catch {
+        blood.thumb2.Refusal { reason } => fail HostRefusal { text: "Thumb-2 cannot compile $name ($reason)" }
+    }
+    if header is .Some((path, text)) && !qv2_write_header(path, text) {
+        fail HostRefusal { text: "could not write C header $path" }
+    }
+    if !qv2_write_build_file(out, archive.view_of()) { fail HostRefusal { text: "could not write Thumb-2 archive $out" } }
+    .Built { text: "ok: built $name -> $out (native Thumb-2)\n" }
+}

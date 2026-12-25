@@ -2042,7 +2042,7 @@ test "Windows COFF flag keys compiler identity, keeps backing eligible, and zero
             match blood.drive_core.physical_host_target().arch() {
                 .X86_64 => ("x86_64-pc-windows-msvc", 0x64, 0x86)
                 .Aarch64 => ("aarch64-pc-windows-msvc", 0x64, 0xaa)
-                .Wasm32 => return
+                .Wasm32 | .ThumbV8MMain => return
             }
         let cc_path = blood.drive_core.cc_program()
         if !blood.drive_core.link_cc_is_clang(cc_path) { return }
@@ -8733,5 +8733,19 @@ test "issue 4191: staging and clang -S drop align 64 under -Os/-Oz" {
             std.os.read_file(s_path, mut buf)?
             assert emit_asm_has_align64(buf.to_str()?) == want_align
         }
+    }
+}
+
+test "Cortex-M33 pins FPv5 hard float across LLVM and native C, independent of host CPU" {
+    let target = blood.drive_core.CORTEX_M33.triple()
+    for purpose in [blood.drive_core.EmitPurpose.Release, blood.drive_core.EmitPurpose.Dev] {
+        let flags = cc_identity_flags(purpose, target, "apple-m1", .Thin)
+        let cc = CcIdentity { version: "clang", target: target.clone(), flags: flags.clone() }
+        let native = native_plan_flags(purpose, cc, ["-std=c11"])
+        for flag in ["-mcpu=cortex-m33", "-mthumb", "-mfpu=fpv5-sp-d16", "-mfloat-abi=hard", "-ffreestanding"] {
+            assert flags.contains(flag) && native.contains(flag)
+        }
+        assert flags.contains("--target=$target") && !flags.contains("-fPIC")
+        assert !flags.contains("-mcpu=apple-m1") && !flags.contains("-flto=thin")
     }
 }

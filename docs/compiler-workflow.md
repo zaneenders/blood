@@ -90,6 +90,11 @@ cache back on. `blood test --tsan` sets the switch for you; set it yourself to r
 Static libraries build for Linux (GNU and musl) and for Apple arm64: macOS 15, iOS 17.4, Mac Catalyst 17.4,
 tvOS 17.4, visionOS 1.1 and watchOS 26 (10.4 in the simulator), or newer.
 
+Static libraries build for Linux (GNU and musl), Apple arm64 and
+[Cortex-M33 with hard float](guide/ffi.md#cortex-m33-experimental). The Apple deployment minimums
+are macOS 15, iOS 17, Mac Catalyst 17, tvOS 17, visionOS 1 and watchOS 26 (10 in the simulator).
+For bare metal, use `--target cortex-m33 --emit staticlib` and link the archive into your firmware.
+
 ## Look things up
 
 - `blood map compiler/own --docs` lists what a directory holds. `blood map '*lower*'` finds a name.

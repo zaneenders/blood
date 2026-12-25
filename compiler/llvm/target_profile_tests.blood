@@ -1,5 +1,5 @@
-/// Tests for `target_profile.blood`: all 18 `TARGET_PROFILES` rows and their pinned answers, the
-/// ten Apple arm64 destinations' SDK/triple/floor facts, unified triple parsing (versioned and unversioned Apple
+/// Tests for `target_profile.blood`: all 19 `TARGET_PROFILES` rows, the ten Apple arm64
+/// destinations' SDK/triple/floor facts, unified triple parsing (versioned and unversioned Apple
 /// spellings), `CAbi`, `ObjFormat`, `BlameSection`, `ErrnoKind`, artifact extensions, and
 /// `bind.Pack` roundtrip.
 namespace compiler;
@@ -14,9 +14,9 @@ priv fn tp_pack_roundtrip(p: TargetProfile) -> TargetProfile fails { std.Malform
     out
 }
 
-test "all 18 TARGET_PROFILES rows agree on lookup, triple parsing, CAbi, ObjFormat, ErrnoKind, and artifact extensions" {
-    assert TARGET_PROFILES.len == 18
-    for i in 0..18 {
+test "all 19 TARGET_PROFILES rows agree on lookup, triple parsing, CAbi, ObjFormat, ErrnoKind, and artifact extensions" {
+    assert TARGET_PROFILES.len == 19
+    for i in 0..TARGET_PROFILES.len {
         let p = TARGET_PROFILES[i]
         assert target_profile(p.target) == p
         assert target_from_name_or_triple(p.spelling()) == Option.Some(ParsedTarget { target: p.target, env: triple_default_env(p.os) })
@@ -25,7 +25,7 @@ test "all 18 TARGET_PROFILES rows agree on lookup, triple parsing, CAbi, ObjForm
         assert target_is_windows(p.target) == (p.os is TargetOsKind.Windows)
         assert target_is_wasm(p.target) == (p.obj_format is ObjFormat.Wasm)
         assert target_is_freestanding(p.target) == p.is_freestanding()
-        assert p.is_freestanding() == (p.target is LlvmTarget.Wasm32Unknown)
+        assert p.is_freestanding() == (p.target is LlvmTarget.Wasm32Unknown || p.target is LlvmTarget.CortexM33)
         assert target_ptr_width(p.target) == p.ptr_width
         assert target_stores_le(p.target) == (p.endian is Endian.Little)
         assert target_blame_section(p.target) == p.blame_section_name()
@@ -36,7 +36,7 @@ test "all 18 TARGET_PROFILES rows agree on lookup, triple parsing, CAbi, ObjForm
         assert p.spelling().len > 0u64
         assert p.triple().len > 0u64
         assert tp_pack_roundtrip(p)? == p
-        for j in (i + 1)..18 {
+        for j in (i + 1)..TARGET_PROFILES.len {
             let q = TARGET_PROFILES[j]
             assert p.target != q.target
             assert p.spelling() != q.spelling()
@@ -120,7 +120,7 @@ priv const LAYOUT_WASM32: str = "e-m:e-p:32:32-p10:8:8-p20:8:8-i64:64-i128:128-n
 
 /// Every target's OS tag, default environment, `is_windows`, `is_coff`, C `long` and `off_t` bits,
 /// and data layout, spelled out so no derived rule can move one silently.
-priv const PINNED_TARGET_PROFILES: [(LlvmTarget, u8, ParsedEnv, bool, bool, u64, u64, str); 18] = [
+priv const PINNED_TARGET_PROFILES: [(LlvmTarget, u8, ParsedEnv, bool, bool, u64, u64, str); 19] = [
     (.Aarch64MacOs, 1, .Darwin, false, false, 64, 64, LAYOUT_APPLE_ARM64),
     (.X86_64MacOs, 1, .Darwin, false, false, 64, 64, "e-m:o-p270:32:32-p271:32:32-p272:64:64-i64:64-f80:128-n8:16:32:64-S128"),
     (.X86_64Linux, 0, .Gnu, false, false, 64, 64, "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-f80:128-n8:16:32:64-S128"),
@@ -139,6 +139,7 @@ priv const PINNED_TARGET_PROFILES: [(LlvmTarget, u8, ParsedEnv, bool, bool, u64,
     (.Aarch64Watchos, 1, .Darwin, false, false, 64, 64, LAYOUT_APPLE_ARM64),
     (.Aarch64WatchosSimulator, 1, .Darwin, false, false, 64, 64, LAYOUT_APPLE_ARM64),
     (.Aarch64Android, 0, .Android, false, false, 64, 64, LAYOUT_ELF_ARM64),
+    (.CortexM33, 4, .Eabihf, false, false, 32, 32, "e-m:e-p:32:32-Fi8-i64:64-v128:64:128-a:0:32-n32-S64"),
 ]
 
 @budget(max_heap_allocs: 0)
@@ -173,7 +174,7 @@ test "is_windows reads only the OS and is_coff only the object format" {
 }
 
 test "each OS accepts its default C environment and no other, except musl on Linux" {
-    let envs: [ParsedEnv; 6] = [.Darwin, .Gnu, .Msvc, .Wasm, .Musl, .Android]
+    let envs: [ParsedEnv; 7] = [.Darwin, .Gnu, .Msvc, .Wasm, .Musl, .Android, .Eabihf]
     for p in TARGET_PROFILES {
         for env in envs {
             let musl_linux = p.os is .Linux && env is .Musl
@@ -419,4 +420,47 @@ test "unified target_from_triple accepts versioned and unversioned Apple app tri
     ] {
         assert target_from_triple(bad) is Option.None
     }
+}
+
+test "Cortex-M33 uses the hard float Thumb v8-M ABI with no OS or embedded host hooks" {
+    let p = target_profile(LlvmTarget.CortexM33)
+    assert p.is_freestanding() && !p.is_wasm() && !p.is_darwin()
+    assert blood.target_os_bit(p.os_tag()) == 16u8
+    assert p.arch.llvm_name() == "thumbv8m.main" && p.os is .BareMetal
+    assert p.obj_format is .Elf && p.uses_comdat() && p.errno is .Absent
+    assert p.c_abi is .Aapcs32Vfp && c_abi_ptr(p.c_abi) == PtrWidth.B32
+    assert p.c_narrow_int_ext is .SignZeroExt && p.c_bool_ext is .ZeroExt
+    assert !cdylib_firewall(.Library, p.target)
+    for k in [CTargetIntKind.Size, CTargetIntKind.Long, CTargetIntKind.Off, CTargetIntKind.Nfds] {
+        assert c_target_int_bits(p.target, k) == 32
+    }
+    assert shard_layout(p.target) == "e-m:e-p:32:32-Fi8-i64:64-v128:64:128-a:0:32-n32-S64"
+    assert target_from_triple("thumbv8m.main-none-eabihf") == .Some(p.target)
+    for invalid in ["thumbv8m.main-none-eabi", "thumbv8m.base-none-eabihf", "thumbv7em-none-eabihf", "thumbv8m.main-linux-gnu"] {
+        assert target_from_name_or_triple(invalid) is .None
+    }
+}
+
+test "Cortex-M33 refuses unimplemented C record and thread errno conventions" {
+    let m = empty_module()
+    m.refs.push(tlayout(1))
+    m.types.push(ty_scalar(BirScalar.U32))
+    m.types.push(BirTypeNode.Struct { def: 0 })
+    m.structs.push(BirStructDef { def: 0, fields: fields([("a", 0)]), field_ranges: no_ranges() })
+    m.struct_order.push(0)
+    let target = LlvmTarget.CortexM33
+    let memo = emit_memo_for(m, target)
+    assert try {
+        let _ = c_aggregate(m, mut memo, target, 0)?
+        false
+    } catch { BodyGap { reason } => reason.contains("by-value C records") }
+    let sig = CSignature {
+        symbol: "board_init", kind: .Plain, params: [], ret: .Int { scalar: .I32 },
+        errno: true, variadic_from: .None, callbacks: [],
+    }
+    let decls: Vec<EmitRow> = []
+    assert try {
+        collect_ccall_decls(m, mut memo, target, sig, mut decls)?
+        false
+    } catch { BodyGap { reason } => reason.contains("errno") }
 }

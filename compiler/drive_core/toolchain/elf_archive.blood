@@ -1,4 +1,4 @@
-/// Deterministic Linux ELF static archives (`--staticlib`) via `llvm-ar` (or GNU `ar` on Linux),
+/// Deterministic Linux and Cortex-M33 ELF static archives (`--staticlib`) via `llvm-ar` (or GNU `ar` on Linux),
 /// mirroring Apple's `libtool` + `ld -r` path in `link_apple.blood`.
 namespace blood.drive_core;
 
@@ -232,7 +232,38 @@ priv fn elf_run_tool(at: str, prog: str, argv: Vec<str>) needs { std.os.Libc } f
     link_run_tool(cmd, at, Option<Target>.None)?
 }
 
-/// Build a deterministic Linux ELF `.a` archive (with symbol table) at `plan.out_path`.
+/// Check undefined symbols left after optimization, including those in native objects.
+/// Firmware may provide C functions and compiler builtins, but has no Blood runtime.
+priv fn cortex_m33_runtime_ref(symbols: str) -> Option<str> {
+    for line in symbols.lines() {
+        let sym = line.trim()
+        if sym.starts_with("__blood_") || sym.starts_with("blood_rt_") || sym.starts_with("__emutls_") || sym == "__aeabi_read_tp" {
+            return .Some(sym.clone())
+        }
+    }
+    .None
+}
+
+priv fn check_cortex_m33_archive(cc_path: str, archive: str) needs { std.os.Libc } fails { LinkFault } {
+    let at = "check Cortex-M33 archive"
+    let .Some(nm) = find_host_tool_for_cc("llvm-nm", ToolKind.Llvm, cc_path) else {
+        fail LinkFault.Spawn { at, path: "llvm-nm (install LLVM or set BLOOD_LLVM_BIN)" }
+    }
+    let cmd = std.sys.command(nm)
+    for arg in ["--undefined-only", "--just-symbol-name", safe_arg_path(archive)] { std.sys.arg(mut cmd, arg) }
+    let result = provide { std.sys.SystemProcess } {
+        try { std.sys.Process.run_status(cmd)? } catch {
+            std.sys.IoError { path, .. } => fail LinkFault.Spawn { at: at.clone(), path }
+        }
+    }
+    let exit = exit_code(result.status)
+    if exit != 0 { fail LinkFault.Cc { at, exit, stderr: result.stderr } }
+    if cortex_m33_runtime_ref(result.stdout) is .Some(sym) {
+        fail LinkFault.Cc { at, exit: 1u32, stderr: "Cortex-M33 has no hosted Blood runtime. This library requires `$sym`." }
+    }
+}
+
+/// Build a deterministic ELF `.a` archive (with symbol table) at `plan.out_path`.
 /// Plain non-LTO archives pack every object via `ar rcsD` and `@rsp` ([[link_rsp_text]]). When
 /// LTO is active (`--lto thin|full`), objects are first lowered to a single native PIC relocatable
 /// object via `ld.lld -r` so GNU `ld` can consume the archive without an LLVM bitcode plugin. With
@@ -359,6 +390,7 @@ priv fn link_elf_static_archive(plan: LinkPlan, inputs: LinkInputs, cc_path: str
     std.os.unlink_quiet(scratch.tmp)
     created_tmp = true
     elf_run_tool("archive ${plan.out_path}", ar_prog, elf_staticlib_ar_argv(scratch.tmp, ar_input, elf_staticlib_ar_is_llvm(ar_prog)))?
+    if plan.target == CORTEX_M33 { check_cortex_m33_archive(cc_path, scratch.tmp)? }
     link_publish(plan, LinkScratch { rsp: scratch.rsp.clone(), tmp: scratch.tmp.clone(), state: scratch.state.clone(), ver: scratch.ver.clone(), pe_stage: Option<WindowsPeStage>.None })?
     LinkReceipt { bin_path: plan.out_path.clone(), objects: plan.objects.len() + inputs.native_objs.len(), link_ms: (std.rt.monotonic_ns() - started_ns) / 1000000 }
 }

@@ -57,6 +57,7 @@ priv fn prune_fold_core(mut f: BirFunction, types: Vec<BirTypeNode>, on: LlvmTar
         match f.blocks[bi].insts[ii].op {
             BirOp.TargetOs { dst } => {
                 any = true
+                if on is .CortexM33 { continue }
                 let ty_idx = if dst.to_u64() < n_regs { f.reg_types[dst.to_u64()].to_u64() } else { types.len() }
                 if ty_idx < types.len() && types[ty_idx] is BirTypeNode.Enum { def } {
                     f.blocks[bi].insts[ii].op = BirOp.MakeEnum { dst, enum_hash: def, variant_idx: tag.to_u32(), fields: [] }
@@ -177,6 +178,7 @@ pub fn prune_target_blocks(mut f: BirFunction, types: Vec<BirTypeNode>, on: Llvm
     for bi in 0..nb {
         if live[bi] {
             for inst in f.blocks[bi].insts {
+                if on is .CortexM33 && inst.op is .TargetOs { fail BodyGap { reason: "Cortex-M33 has no OS. Remove the std.os.target() or std.os.target_os() query." } }
                 if inst.op is BirOp.CCall { sig, .. } && ((sig.target_mask.to_u64() >> tag.to_u64()) & 1) == 0 {
                     fail BodyGap { reason: "foreign symbol '${sig.symbol}' is @target(os = ${target_os_mask_text(sig.target_mask)}) and reachable on $triple" }
                 }

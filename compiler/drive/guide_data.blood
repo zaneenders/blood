@@ -59,7 +59,7 @@ pub fn guide_all_topics() -> Vec<GuideTopicInfo> {
         GuideTopicInfo { id: r#"testing"#, title: r#"Testing and Verification"#, summary: r#"test blocks, assert, dbg(), TempDir, MemFs, blood test flags, --seeds, pkg/verify"# },
         GuideTopicInfo { id: r#"ui"#, title: r#"Native UI and Terminal UI"#, summary: r#"pkg/ui native GUI, pkg/tui terminal UI, pkg/terminal (App, Style, tokens)"# },
         GuideTopicInfo { id: r#"perf"#, title: r#"Performance and Profiling"#, summary: r#"blood profile, blood bench, @budget, @overflow, SIMD, hidden clones, files and sockets"# },
-        GuideTopicInfo { id: r#"ffi"#, title: r#"FFI, C ABI and WebAssembly"#, summary: r#"Declaring C code, extern service, @export, abi.C, library builds, WebAssembly"# },
+        GuideTopicInfo { id: r#"ffi"#, title: r#"FFI, C ABI and WebAssembly"#, summary: r#"Declaring C code, extern service, @export, abi.C, library builds, Cortex-M33, WebAssembly"# },
         GuideTopicInfo { id: r#"style"#, title: r#"Style and Idioms"#, summary: r#"Everyday Prefer/Avoid idioms, package/file layout, visibility, fluent config, build DSLs"# },
         GuideTopicInfo { id: r#"naming"#, title: r#"Naming (The Blood Lexicon)"#, summary: r#"Canonical vocabulary, lookup/ownership suffixes, predicates, avoiding stutter"# },
         GuideTopicInfo { id: r#"traps"#, title: r#"Traps, Gotchas and Current Gaps"#, summary: r#"Common compiler/runtime traps, CLI refusals, and what Blood does not have yet"# },
@@ -82,7 +82,7 @@ priv const GUIDE_LIST_TEXT: str = r#"Blood guide topics (run `blood guide <topic
   testing       test blocks, assert, dbg(), TempDir, MemFs, blood test flags, --seeds, pkg/verify
   ui            pkg/ui native GUI, pkg/tui terminal UI, pkg/terminal (App, Style, tokens)
   perf          blood profile, blood bench, @budget, @overflow, SIMD, hidden clones, files and sockets
-  ffi           Declaring C code, extern service, @export, abi.C, library builds, WebAssembly
+  ffi           Declaring C code, extern service, @export, abi.C, library builds, Cortex-M33, WebAssembly
   style         Everyday Prefer/Avoid idioms, package/file layout, visibility, fluent config, build DSLs
   naming        Canonical vocabulary, lookup/ownership suffixes, predicates, avoiding stutter
   traps         Common compiler/runtime traps, CLI refusals, and what Blood does not have yet
@@ -839,6 +839,18 @@ pub struct Quad {
 - `app.tick --dev --emit dylib --state-type app.State -o tick.dylib`: hot-reload for `--export-rt` host.
 - Apple: `ios-arm64`, `ios-sim-arm64`, `maccatalyst-arm64`; `tvos`/`visionos`/`watchos` + `-arm64`/`-sim-arm64`. SDKs: `BLOOD_IOS_SDK`, `BLOOD_XROS_SIMULATOR_SDK`, etc.
 - `--emit-header` roots `@export`s; declares `blood_thread_enter`/`leave`, `blood_last_trap_code`/`msg`, `blood_cdylib_last_trap` (`--rt-prefix NAME` renames).
+
+## Cortex-M33 (experimental)
+
+```sh
+blood build PKG --target cortex-m33 --emit staticlib --dev --no-fallback --emit-header board.h -o libboard.a
+```
+
+Native Thumb-2 emits ELF32 without LLVM. Use integers, bool, unit and direct calls. Args must fit r0–r3 (even pairs for 64-bit). Locals and temporaries share 1 KiB per function. Compile C separately.
+
+For floats, slices or bundled C, replace `--dev --no-fallback` with `--opt z` and use ARM-capable Clang, `llvm-ar` and `llvm-nm`.
+
+Also accepts `thumbv8m.main-none-eabihf`. Link with `-mcpu=cortex-m33 -mthumb -mfpu=fpv5-sp-d16 -mfloat-abi=hard`. Supply startup, FPU setup, linker script, imports and compiler helpers (GNU `-lgcc`). Use `-Wl,--gc-sections,-z,noexecstack` with GNU ld. Checks need a fault handler. Static only. No heap, OS, by-value C records, TLS, LTO or sanitizers.
 
 ## WebAssembly
 

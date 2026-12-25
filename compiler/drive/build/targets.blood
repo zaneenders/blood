@@ -252,9 +252,8 @@ pub fn qv2_build_shape(mut owner: blood.store_v2.Session, decls: Vec<V2Decl>, pr
     shape
 }
 
-/// The target rules a link answers before touching the store: a header needs a library kind, an
-/// Apple app target builds one static archive, and `--staticlib` ships arm64 Apple slices and
-/// Linux ELF targets.
+/// Validate the output kind before opening the store. A header requires a library.
+/// Apple app targets and Cortex-M33 require static archives.
 pub fn qv2_link_refusal(kind: blood.drive_core.LinkKind, target: str, emit_header: Option<str>) -> Option<str> {
     if emit_header is Option.Some { .. } && !blood.drive_core.link_is_library(kind) {
         return .Some("--emit-header requires --cdylib or --staticlib")
@@ -263,6 +262,9 @@ pub fn qv2_link_refusal(kind: blood.drive_core.LinkKind, target: str, emit_heade
         return .Some(why)
     }
     let parsed_opt = (try blood.drive_core.Target.parse_or_host(target)).ok()
+    if parsed_opt is .Some(pt) && pt == blood.drive_core.CORTEX_M33 && !blood.drive_core.link_is_archive(kind) {
+        return .Some("Cortex-M33 builds freestanding static libraries only. Pass --emit staticlib.")
+    }
     if parsed_opt is .Some(pt) && blood.drive_core.link_is_apple_app(pt) && !blood.drive_core.link_is_archive(kind) {
         return .Some("Apple app targets build static archives only: pass --staticlib")
     }
@@ -270,11 +272,11 @@ pub fn qv2_link_refusal(kind: blood.drive_core.LinkKind, target: str, emit_heade
         let archive_shown = if target != "" { target.clone() } else { blood.drive_core.host_target_triple() }
         match parsed_opt {
             .Some(at) => {
-                if blood.drive_core.link_is_linux_elf(at) {
+                if blood.drive_core.link_is_linux_elf(at) || at == blood.drive_core.CORTEX_M33 {
                     return .None
                 }
                 if !blood.drive_core.link_is_apple(at) {
-                    return .Some("--staticlib is supported for arm64 Apple and Linux ELF targets only; '$archive_shown' is not supported")
+                    return .Some("--staticlib is supported for arm64 Apple, Linux ELF and Cortex-M33 targets only; '$archive_shown' is not supported")
                 }
                 if !blood.drive_core.link_is_apple_arm64(at) {
                     return .Some("--staticlib supports Blood's arm64 Apple slices only (macos-arm64, ios-arm64, ios-sim-arm64, maccatalyst-arm64, tvos-arm64, tvos-sim-arm64, visionos-arm64, visionos-sim-arm64, watchos-arm64, watchos-sim-arm64); '$archive_shown' is not one of them")
@@ -581,14 +583,18 @@ pub fn qv2_header_output_collision(out: str, header: str) -> bool needs { std.sy
 /// they land atomically and never through a V1 store. A link or directory standing at `path`
 /// itself is refused, never replaced.
 pub fn qv2_write_header(path: str, text: str) -> bool needs { std.sys.Fs } {
+    let bytes = std.bytes.of_str(text)
+    qv2_write_build_file(path, bytes.view_of())
+}
+
+priv fn qv2_write_build_file(path: str, bytes: [u8]) -> bool needs { std.sys.Fs } {
     let leaf: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(path)?) } catch { std.sys.IoError { .. } => .None }
     if leaf is .Some(st) && !(st.kind is .File) { return false }
     let dir = blood.drive_core.path_parent_dir(path)
     if dir != "" {
         try { std.sys.Fs.make_dir_all(dir)? } catch { std.sys.IoError { .. } => return false }
     }
-    let bytes = std.bytes.of_str(text)
-    try { std.sys.Fs.write_atomic(path, bytes.view_of())? } catch { std.sys.IoError { .. } => return false }
+    try { std.sys.Fs.write_atomic(path, bytes)? } catch { std.sys.IoError { .. } => return false }
     true
 }
 

@@ -1,0 +1,300 @@
+namespace blood.thumb2
+
+priv fn scalar_kind(scalar: compiler.BirScalar) -> Kind fails { Refusal } {
+    if compiler.is_float(scalar) { fail Refusal { reason: "unsupported scalar ${compiler.scalar_spelling(scalar)}" } }
+    .Int { scalar }
+}
+
+priv fn kind(types: Vec<compiler.BirTypeNode>, id: u32) -> Kind fails { Refusal } {
+    if id.to_u64() >= types.len() { fail Refusal { reason: "invalid type index" } }
+    match types[id.to_u64()] {
+        .Unit => .Unit
+        .Bool => .Bool
+        .Scalar { scalar } => scalar_kind(scalar)?
+        _ => fail Refusal { reason: "only integer, bool and unit values are supported" }
+    }
+}
+
+priv struct Frame {
+    pub slots: Vec<Place> = []
+    pub regs: Vec<Place> = []
+    pub words: u16 = 0
+}
+
+priv fn reserve(mut words: u16, ty: Kind) -> Place fails { Refusal } {
+    let p = Place { word: words, kind: ty }
+    if !(ty is .Unit) { words += if wide(ty) { 2u16 } else { 1u16 } }
+    // The 16-bit SP-relative addressing mode has an eight-bit word index.
+    if words > 256 { fail Refusal { reason: "function needs more than 1024 bytes of local stack space" } }
+    p
+}
+
+priv fn layout(f: compiler.BirFunction, types: Vec<compiler.BirTypeNode>) -> Frame fails { Refusal } {
+    let frame = Frame {}
+    for s in f.slots {
+        if s.id.to_u64() != frame.slots.len() || s.guarded || s.kind is .ParamInout {
+            fail Refusal { reason: "unsupported mutable or guarded slot" }
+        }
+        let slot = reserve(mut frame.words, kind(types, s.ty)?)?
+        frame.slots.push(slot)
+    }
+    for id in f.reg_types {
+        let reg = reserve(mut frame.words, kind(types, id)?)?
+        frame.regs.push(reg)
+    }
+    if frame.words % 2 != 0 { frame.words += 1 }
+    frame
+}
+
+priv fn local(frame: Frame, place: compiler.BirPlace) -> Place fails { Refusal } {
+    if place.projections.len() != 0 { fail Refusal { reason: "projected place" } }
+    frame.slots[place.root.to_u64()]
+}
+
+priv fn transfer(mut code: Vec<u8>, dst: Place, src: Place) fails { Refusal } {
+    if dst.kind != src.kind { fail Refusal { reason: "incompatible scalar transfer" } }
+    load(mut code, 0, src)
+    save(mut code, dst, 0)
+}
+
+/// AAPCS32 allocates double words to even register pairs. Reject a signature
+/// that needs stack arguments before it could overwrite a live argument.
+priv fn argument_register(mut next: u16, ty: Kind) -> u16 fails { Refusal } {
+    if wide(ty) && next % 2 != 0 { next += 1 }
+    let reg = next
+    if !(ty is .Unit) { next += if wide(ty) { 2u16 } else { 1u16 } }
+    if next > 4 { fail Refusal { reason: "argument list exceeds r0-r3" } }
+    reg
+}
+
+priv fn argument(frame: Frame, arg: compiler.BirCallArg) -> Place fails { Refusal } {
+    match arg {
+        .ByValue { convention: .Inout, .. } | .ByPlace { convention: .Inout, .. } =>
+            fail Refusal { reason: "mutable argument" }
+        .ByValue { reg, .. } => frame.regs[reg.to_u64()]
+        .ByPlace { place, .. } => local(frame, place)?
+    }
+}
+
+priv fn invoke(mut image: Image, frame: Frame, dst: u32, args: Vec<compiler.BirCallArg>, move callee: Callee) fails { Refusal } {
+    let next = 0u16
+    for arg in args {
+        let p = argument(frame, arg)?
+        let r = argument_register(mut next, p.kind)?
+        load(mut image.text, r, p)
+    }
+    call(mut image, move callee)
+    save(mut image.text, frame.regs[dst.to_u64()], 0)
+}
+
+priv fn check_import(frame: Frame, dst: u32, args: Vec<compiler.BirCallArg>, sig: compiler.CSignature) fails { Refusal } {
+    if !(sig.kind is .Plain) || sig.errno || sig.variadic_from is .Some(_) || sig.callbacks.len() != 0 ||
+        sig.ctx_params.len() != 0 || sig.target_mask != 255 || sig.params.len() != args.len() {
+        fail Refusal { reason: "unsupported C signature for ${sig.symbol}" }
+    }
+    for i in 0..args.len() {
+        let .Int { scalar } = sig.params[i] else { fail Refusal { reason: "noninteger argument to ${sig.symbol}" } }
+        let p = argument(frame, args[i])?
+        if p.kind != scalar_kind(scalar)? { fail Refusal { reason: "argument type mismatch for ${sig.symbol}" } }
+    }
+    let ret: Kind = match sig.ret {
+        .Void => .Unit
+        .Int { scalar } => scalar_kind(scalar)?
+        _ => fail Refusal { reason: "noninteger return from ${sig.symbol}" }
+    }
+    if ret != frame.regs[dst.to_u64()].kind { fail Refusal { reason: "return type mismatch for ${sig.symbol}" } }
+}
+
+priv fn cast_scalar(mut code: Vec<u8>, dst: Place, src: Place, op: compiler.BirCastKind) fails { Refusal } {
+    load(mut code, 0, src)
+    match op {
+        .IntExtendSigned => code.push_u16_le(0x17c1) // asrs r1,r0,#31
+        .IntExtendUnsigned => code.push_u16_le(0x2100) // movs r1,#0
+        .IntTrunc | .Bitcast => ()
+        _ => fail Refusal { reason: "noninteger cast" }
+    }
+    save(mut code, dst, 0)
+}
+
+/// A LoadConstDef indexes the unit's reference table, just like a direct
+/// call. Only immediate values can be embedded without a data section.
+priv fn scalar_constants(prog: blood.query.ClosedBundle) -> Map<blood.Hash, u64> fails { Refusal } {
+    let constants = Map.new<blood.Hash, u64>()
+    for c in prog.consts {
+        let root = c.baked.root.to_u64()
+        if root >= c.baked.nodes.len() { fail Refusal { reason: "invalid constant root" } }
+        let bits: u64 = match c.baked.nodes[root] {
+            .Unit => 0
+            .Bool { value } => if value { 1 } else { 0 }
+            .Scalar { scalar, bits: raw } if !compiler.is_float(scalar) => raw
+            _ => continue
+        }
+        constants.insert(c.baked.def, bits)
+    }
+    constants
+}
+
+priv fn reference(refs: Vec<Option<blood.Hash>>, index: u32) -> blood.Hash fails { Refusal } {
+    if index.to_u64() >= refs.len() { fail Refusal { reason: "invalid reference index" } }
+    refs[index.to_u64()] ?? fail Refusal { reason: "unresolved reference" }
+}
+
+priv fn instruction(mut image: Image, frame: Frame, op: compiler.BirOp, refs: Vec<Option<blood.Hash>>, units: Map<blood.Hash, u64>, constants: Map<blood.Hash, u64>) fails { Refusal } {
+    match op {
+        .Const { dst, value } => {
+            let bits: u64 = match value {
+                .Unit => 0
+                .Bool { value: b } => if b { 1 } else { 0 }
+                .Scalar { bits: raw, .. } => raw
+            }
+            literal(mut image.text, frame.regs[dst.to_u64()], bits)
+        }
+        // The address arrives as u64. Only r2 (the low word) addresses memory on M33.
+        .VolatileLoad { dst, addr, width } => {
+            let opcode: u16 = match width {
+                .U8 => 0x7810 // ldrb r0,[r2]
+                .U16 => 0x8810 // ldrh r0,[r2]
+                .U32 => 0x6810 // ldr r0,[r2]
+                .U64 => fail Refusal { reason: "64-bit volatile load would split on Cortex-M33" }
+            }
+            load(mut image.text, 2, frame.regs[addr.to_u64()])
+            image.text.push_u16_le(opcode)
+            save(mut image.text, frame.regs[dst.to_u64()], 0)
+        }
+        .VolatileStore { addr, val, width } => {
+            let opcode: u16 = match width {
+                .U8 => 0x7010 // strb r0,[r2]
+                .U16 => 0x8010 // strh r0,[r2]
+                .U32 => 0x6010 // str r0,[r2]
+                .U64 => fail Refusal { reason: "64-bit volatile store would split on Cortex-M33" }
+            }
+            load(mut image.text, 2, frame.regs[addr.to_u64()])
+            load(mut image.text, 0, frame.regs[val.to_u64()])
+            image.text.push_u16_le(opcode)
+        }
+        .LoadConstDef { dst, def_hash } => {
+            let hash = reference(refs, def_hash)?
+            let bits = constants.get_cloned(hash) ?? fail Refusal { reason: "expected an integer or boolean constant" }
+            literal(mut image.text, frame.regs[dst.to_u64()], bits)
+        }
+        .Copy { dst, src } => transfer(mut image.text, frame.regs[dst.to_u64()], frame.regs[src.to_u64()])?
+        .LoadPlace { dst, place } => transfer(mut image.text, frame.regs[dst.to_u64()], local(frame, place)?)?
+        .StorePlace { place, src } => transfer(mut image.text, local(frame, place)?, frame.regs[src.to_u64()])?
+        .TakeSlot { dst, slot } => transfer(mut image.text, frame.regs[dst.to_u64()], frame.slots[slot.to_u64()])?
+        .DropSlot | .ContractBegin | .ContractEnd => () // No owned data or runtime frames.
+        .Unary { dst, op: un, src, .. } => unary(mut image.text, un, frame.regs[dst.to_u64()], frame.regs[src.to_u64()])?
+        .Binary { dst, op: bin, lhs, rhs, .. } =>
+            binary(mut image, bin, frame.regs[dst.to_u64()], frame.regs[lhs.to_u64()], frame.regs[rhs.to_u64()])?
+        .Cast { dst, src, kind: cast, .. } => cast_scalar(mut image.text, frame.regs[dst.to_u64()], frame.regs[src.to_u64()], cast)?
+        .Call { dst, callee, args } => {
+            let hash = reference(refs, callee)?
+            let index = units.get_cloned(hash) ?? fail Refusal { reason: "unresolved direct call" }
+            invoke(mut image, frame, dst, args, .Local { index })?
+        }
+        .CCall { dst, errno: .None, sig, args } => {
+            check_import(frame, dst, args, sig)?
+            invoke(mut image, frame, dst, args, .External { name: sig.symbol.clone() })?
+        }
+        _ => fail Refusal { reason: "unsupported instruction ${compiler.bir_op_name(op)}" }
+    }
+}
+
+priv fn terminator(mut code: Vec<u8>, frame: Frame, mut jumps: Vec<Jump>, term: compiler.BirTerminator) fails { Refusal } {
+    match term {
+        .Jump { target } => jump(mut code, mut jumps, target)
+        .Branch { cond, then_bb, else_bb, .. } => {
+            load(mut code, 0, frame.regs[cond.to_u64()])
+            code.push_u16_le(0x2800) // cmp r0,#0
+            code.push_u16_le(0xd001) // beq over the first B.W
+            jump(mut code, mut jumps, then_bb)
+            jump(mut code, mut jumps, else_bb)
+        }
+        .Switch { discr, discr_ty, cases, default_bb } => {
+            let input = frame.regs[discr.to_u64()]
+            load(mut code, 0, input)
+            for c in cases {
+                let bits = compiler.canonical_scalar_bits(discr_ty, c.case)
+                immediate(mut code, 2, (bits & 0xffffffff).to_u32())
+                if wide(input.kind) {
+                    immediate(mut code, 3, (bits >> 32).to_u32())
+                    code.push_u16_le(0x4299) // cmp r1,r3
+                    code.push_u16_le(0xd103) // bne past low comparison and B.W
+                }
+                code.push_u16_le(0x4290) // cmp r0,r2
+                code.push_u16_le(0xd101) // bne past B.W
+                jump(mut code, mut jumps, c.block)
+            }
+            jump(mut code, mut jumps, default_bb)
+        }
+        .Return { value, .. } => {
+            load(mut code, 0, frame.regs[value.to_u64()])
+            stack(mut code, frame.words, false)
+            code.push_u16_le(0xbd10) // pop {r4,pc}
+        }
+        .Trap => code.push_u16_le(0xde00) // udf #0
+        _ => fail Refusal { reason: "unsupported block terminator" }
+    }
+}
+
+priv fn function(mut image: Image, f: compiler.BirFunction, unit: blood.link.LinkUnit, units: Map<blood.Hash, u64>, constants: Map<blood.Hash, u64>) fails { Refusal } {
+    if f.uses_arena { fail Refusal { reason: "arena allocation" } }
+    if f.fails is .Some(_) { fail Refusal { reason: "fallible function" } }
+    if f.budget is .Some(_) { fail Refusal { reason: "runtime budget" } }
+    if f.target_mask != 255 || f.target_features != 0 { fail Refusal { reason: "target attributes" } }
+    if f.wired.len() != 0 || f.needs.len() != 0 { fail Refusal { reason: "runtime service state" } }
+    let frame = layout(f, unit.unit.types)?
+    let _ = kind(unit.unit.types, f.return_type)?
+    let start = image.text.len().to_u32()
+    image.text.push_u16_le(0xb510) // push {r4,lr}, keeping SP eight-byte aligned
+    stack(mut image.text, frame.words, true)
+    let next = 0u16
+    for p in f.params {
+        if p.convention is .Inout { fail Refusal { reason: "mutable parameter" } }
+        let slot = frame.slots[p.slot.to_u64()]
+        let reg = argument_register(mut next, slot.kind)?
+        save(mut image.text, slot, reg)
+    }
+    let offsets: Vec<u64> = []
+    let jumps: Vec<Jump> = []
+    for block in f.blocks {
+        if block.id.to_u64() != offsets.len() { fail Refusal { reason: "invalid block order" } }
+        offsets.push(image.text.len())
+        for inst in block.insts { instruction(mut image, frame, inst.op, unit.refs, units, constants)? }
+        terminator(mut image.text, frame, mut jumps, block.term)?
+    }
+    for site in jumps {
+        let target = offsets.get_cloned(site.block.to_u64()) ?? fail Refusal { reason: "invalid branch target" }
+        patch_jump(mut image.text, site.offset, target)?
+    }
+    image.functions.push(Function { export: f.export_name.clone(), start, size: image.text.len().to_u32() - start })
+}
+
+/// Lower the checked, closed function graph directly to a GNU-compatible
+/// ARM static library. Unsupported BIR stops the build before publication.
+pub fn emit_archive(prog: blood.query.ClosedBundle, exports: Vec<str>) -> Vec<u8> fails { Refusal } {
+    // A single export closes as .Main, several close as .Exports. Both
+    // carry the library ABI once the driver selects a static library.
+    if !(prog.entry_abi is .Library) || !(prog.const_trap is .None) || prog.runtime.len() != 0 {
+        fail Refusal { reason: "requires freestanding exports without runtime dependencies" }
+    }
+    let image = Image {}
+    let seen = Set.new<str>()
+    let constants = scalar_constants(prog)?
+    for fu in prog.units {
+        let f = try { blood.link.decode_unit_body(fu.unit)? } catch {
+            _ => fail Refusal { reason: "invalid function body" }
+        }
+        if f.export_name is .Some(name) {
+            if f.signal_safe || !exports.contains(name) { fail Refusal { reason: "unexpected C entry $name" } }
+            let _ = seen.insert(name.clone())
+        }
+        try { function(mut image, f, fu.unit, prog.unit_by_hash, constants)? } catch {
+            Refusal { reason } => {
+                let name = f.export_name ?? "local function ${image.functions.len()}"
+                fail Refusal { reason: "$name: $reason" }
+            }
+        }
+    }
+    if seen.len() != exports.len() { fail Refusal { reason: "missing C export" } }
+    static_library(image)?
+}

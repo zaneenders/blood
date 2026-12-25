@@ -50,6 +50,18 @@ pub struct Quad {
 - Apple: `ios-arm64`, `ios-sim-arm64`, `maccatalyst-arm64`; `tvos`/`visionos`/`watchos` + `-arm64`/`-sim-arm64`. SDKs: `BLOOD_IOS_SDK`, `BLOOD_XROS_SIMULATOR_SDK`, etc.
 - `--emit-header` roots `@export`s; declares `blood_thread_enter`/`leave`, `blood_last_trap_code`/`msg`, `blood_cdylib_last_trap` (`--rt-prefix NAME` renames).
 
+## Cortex-M33 (experimental)
+
+```sh
+blood build PKG --target cortex-m33 --emit staticlib --dev --no-fallback --emit-header board.h -o libboard.a
+```
+
+Native Thumb-2 emits ELF32 without LLVM. Use integers, bool, unit and direct calls. Args must fit r0–r3 (even pairs for 64-bit). Locals and temporaries share 1 KiB per function. Compile C separately.
+
+For floats, slices or bundled C, replace `--dev --no-fallback` with `--opt z` and use ARM-capable Clang, `llvm-ar` and `llvm-nm`.
+
+Also accepts `thumbv8m.main-none-eabihf`. Link with `-mcpu=cortex-m33 -mthumb -mfpu=fpv5-sp-d16 -mfloat-abi=hard`. Supply startup, FPU setup, linker script, imports and compiler helpers (GNU `-lgcc`). Use `-Wl,--gc-sections,-z,noexecstack` with GNU ld. Checks need a fault handler. Static only. No heap, OS, by-value C records, TLS, LTO or sanitizers.
+
 ## WebAssembly
 
 `blood build app.main --target wasm32-wasip1 -o app.wasm` (or `wasm32-unknown-unknown --emit cdylib`, `--export-memory`). One thread (`Tasks.width() == 1`; `PoolTasks` runs inline). WASI: `std.sys.Stdio` only. SIMD128 on (`BLOOD_CPU=-mno-simd128` off). Wasm `ld_flags`: `--allow-undefined`, `--export-memory`, `-L<dir>` (`-pthread` and `-Wl,-rpath,<dir>` are native-only); else `BLOOD_WASM_LD`.

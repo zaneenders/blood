@@ -84,6 +84,7 @@ priv struct DirectState {
     priv resolved_tys: Vec<u32> = [], priv struct_ty_off: Vec<u64> = [], priv enum_ty_off: Vec<u64> = [],
     priv callee_ty_off: Vec<u64> = [], priv const_tys: Vec<u32> = [],
     priv has_quotes: bool = false,
+    priv bare_metal: bool = false,
 }
 
 priv fn db_def(mut b: DirectState, ref_id: DefRef) -> u32 {
@@ -167,7 +168,12 @@ priv fn db_rt(mut b: DirectState, env: DirectEmitEnv, name: str, presence: RtPre
     if b.rt_seen.contains(name) { return }
     match env.rt_by_name.lookup_str(name) {
         Option.Some(rdef) => { b.rt_seen.insert(name.clone()); b.rt_names.push(name.clone()); db_callee(mut b, env, rdef)? }
-        Option.None => if presence is RtPresence.Required { fail compiler.BodyGap { reason: "missing runtime helper during direct build: $name" } }
+        Option.None => if presence is RtPresence.Required {
+            if b.bare_metal {
+                fail compiler.BodyGap { reason: "Cortex-M33 needs allocation-free code. This operation requires the hosted Blood runtime ($name)." }
+            }
+            fail compiler.BodyGap { reason: "missing runtime helper during direct build: $name" }
+        }
     }
 }
 
@@ -757,7 +763,8 @@ pub fn direct_unit_input_with_leaf_pool(
         let lay_defs: Vec<LayoutId> = [match r { Option.Some(DefRef.Layout { id: lid }) => lid, Option.Some(DefRef.Unit) | Option.Some(DefRef.Quote { .. }) | Option.None => layout_id_content(blood.zero_hash()) } for r in refs]
         Option.Some(NominalLayout.Enum { id: eh, variants: fen.variants.clone(), group, types: types.clone(), defs: lay_defs })
     } else { Option.None }
-    let b = DirectState { self_fail_nom }
+    let bare_metal = env.rt_by_name.len() == 0 && compiler.target_from_triple(opts.target) is .Some(.CortexM33)
+    let b = DirectState { self_fail_nom, bare_metal }
     db_walk_fn(mut b, env, id, f, refs, types)?
     let unit_ty_map: Vec<Option<u32>> = std.mem.take(mut b.unit_ty_map)
     let selected_idxs: Vec<u64> = []
