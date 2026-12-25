@@ -7,7 +7,7 @@ board addresses and USB recovery in the firmware project.
 
 ## Pin and patch inventory
 
-The current integration tracks upstream dev at `10dffe3a`. Use the seed
+The current integration tracks upstream dev at `5fcd40fb`. Use the seed
 recorded in `.github/release/seed.json` (v0.0.22 for this integration).
 The earlier candidate 0.0.20003 was built at 7cc8b8c7 on v0.0.20.
 Keep its compiler and sealed std-store together for rollback. Build each
@@ -25,8 +25,8 @@ Imported patch SHA-256 is
 It is already applied. The older cortex-m33 fork lacks the native emitter.
 The dev integration uses the current frame layout and compile-time
 nondeterminism checks. Both LLVM operations are impure, even when the
-loaded value is discarded. The Cortex-M33 target uses the freestanding
-runtime and the EABI hard-float environment in the target contract.
+loaded value is discarded. The Cortex-M33 target uses a bare-metal
+runtime contract and the EABI hard-float environment in the target contract.
 
 ## Bootstrap in isolation
 
