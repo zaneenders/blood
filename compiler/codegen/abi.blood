@@ -9,6 +9,7 @@ pub enum CAbi {
     SysV64,
     Win64,
     Wasm32,
+    Aapcs32Vfp,
 }
 
 /// The C ABI a target crosses calls under, projected directly from `TARGET_PROFILES`.
@@ -17,8 +18,8 @@ pub fn c_abi(t: LlvmTarget) -> CAbi {
     target_profile(t).c_abi
 }
 
-/// The pointer width a C ABI lays its records out at: 4 bytes on Wasm32, 8 bytes on 64-bit targets.
-pub fn c_abi_ptr(a: CAbi) -> PtrWidth { if a is CAbi.Wasm32 { PtrWidth.B32 } else { PtrWidth.B64 } }
+/// The pointer width a C ABI lays its records out at: 4 bytes on Wasm32 and ARM32, 8 bytes on 64-bit targets.
+pub fn c_abi_ptr(a: CAbi) -> PtrWidth { if a is CAbi.Wasm32 || a is CAbi.Aapcs32Vfp { PtrWidth.B32 } else { PtrWidth.B64 } }
 
 /// The ABI's name, for a refusal that says which convention was asked for.
 pub fn c_abi_name(a: CAbi) -> str {
@@ -27,6 +28,7 @@ pub fn c_abi_name(a: CAbi) -> str {
         CAbi.SysV64 => "SysV64"
         CAbi.Win64 => "Win64"
         CAbi.Wasm32 => "Wasm32"
+        CAbi.Aapcs32Vfp => "Aapcs32Vfp"
     }
 }
 

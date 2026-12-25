@@ -103,6 +103,7 @@ test "vm_gap_reach and native_trap_site distinguish Some(0) from None and vm_tar
     assert vm_target_os("custom-linux") == .Some(compiler.target_os_tag(compiler.LlvmTarget.X86_64Linux))
     assert vm_target_os("custom-windows") == .Some(compiler.target_os_tag(compiler.LlvmTarget.X86_64Windows))
     assert vm_target_os("custom-wasm") == .Some(compiler.target_os_tag(compiler.LlvmTarget.Wasm32Unknown))
+    assert vm_target_os("cortex-m33") == .Some(compiler.target_os_tag(compiler.LlvmTarget.CortexM33))
     assert vm_target_os("custom-darwin") == .Some(compiler.target_os_tag(compiler.LlvmTarget.Aarch64MacOs))
 }
 

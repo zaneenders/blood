@@ -132,6 +132,12 @@ priv fn copy_parameters(request: QueryRequest) -> Map<blood_core.InputKey, Vec<u
     pinned.insert(comptime_mode_key(), blood_core.packed(blood.comptime.comptime_mode_stamp()))
     if pinned.get_view(close_target_key()) is .Some(raw) {
         let target = decode_answer<CloseTarget>(raw.view_of()) ?? fail QueryFault.Invalid
+        // The checkout catalog is shared with hosted builds. Exclude its runtime roots
+        // from every Cortex-M33 input, including constant evaluation and specialization.
+        if compiler.target_from_triple(target.triple) is .Some(.CortexM33) && target.runtime.len() != 0 {
+            target.runtime.clear()
+            pinned.insert(close_target_key(), blood_core.packed(target))
+        }
         if HostTriple.from_triple(target.triple) is .Some(host) {
             pinned.insert(host_triple_key(), blood_core.packed(host))
         }

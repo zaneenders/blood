@@ -1,0 +1,106 @@
+namespace blood.thumb2
+
+/// Values live in SP-relative word slots between instructions. The low word
+/// travels in r0 or r2, the high word in the next register. Across a call
+/// even a caller-clobbered register can be reloaded from its original slot.
+@derive(Copy, Eq)
+priv enum Kind { Unit, Bool, Int { scalar: compiler.BirScalar } }
+
+@derive(Copy)
+priv struct Place { pub word: u16, pub kind: Kind }
+
+priv fn width(k: Kind) -> u16 {
+    if k is .Int { scalar } { compiler.bit_width(scalar).to_u16() } else { 32 }
+}
+
+priv fn wide(k: Kind) -> bool { width(k) == 64 }
+priv fn signed(k: Kind) -> bool { k is .Int { scalar } && compiler.is_signed_int(scalar) }
+
+/// Keep byte and halfword values extended to the full register, both in
+/// local storage and across the AAPCS32 interface.
+priv fn extend(mut code: Vec<u8>, ty: Kind, dst: u16, src: u16) {
+    let op: u16 = match ty {
+        .Int { scalar: .I16 } => 0xb200
+        .Int { scalar: .I8 } => 0xb240
+        .Int { scalar: .U16 } => 0xb280
+        .Int { scalar: .U8 } => 0xb2c0
+        _ => return
+    }
+    code.push_u16_le(op | (src << 3) | dst)
+}
+
+priv fn load(mut code: Vec<u8>, dst: u16, src: Place) {
+    if src.kind is .Unit { return }
+    code.push_u16_le(0x9800 | (dst << 8) | src.word)
+    if wide(src.kind) { code.push_u16_le(0x9800 | ((dst + 1) << 8) | (src.word + 1)) }
+}
+
+priv fn save(mut code: Vec<u8>, dst: Place, src: u16) {
+    if dst.kind is .Unit { return }
+    extend(mut code, dst.kind, src, src)
+    code.push_u16_le(0x9000 | (src << 8) | dst.word)
+    if wide(dst.kind) { code.push_u16_le(0x9000 | ((src + 1) << 8) | (dst.word + 1)) }
+}
+
+priv fn stack(mut code: Vec<u8>, words: u16, allocate: bool) {
+    let remaining = words
+    while remaining != 0 {
+        let n = if remaining > 126 { 126u16 } else { remaining }
+        let base = if allocate { 0xb080u16 } else { 0xb000u16 }
+        code.push_u16_le(base | n)
+        remaining -= n
+    }
+}
+
+/// MOVW / MOVT encode the immediate as imm4:i:imm3:imm8 across two halfwords.
+priv fn move_half(mut code: Vec<u8>, op: u16, dst: u16, bits: u16) {
+    code.push_u16_le(op | ((bits >> 1) & 0x400) | (bits >> 12))
+    code.push_u16_le(((bits << 4) & 0x7000) | (dst << 8) | (bits & 255))
+}
+
+priv fn immediate(mut code: Vec<u8>, dst: u16, bits: u32) {
+    if bits < 256 {
+        code.push_u16_le(0x2000 | (dst << 8) | bits.to_u16()) // movs
+        return
+    }
+    move_half(mut code, 0xf240, dst, (bits & 0xffff).to_u16())
+    if bits > 0xffff { move_half(mut code, 0xf2c0, dst, (bits >> 16).to_u16()) }
+}
+
+priv fn literal(mut code: Vec<u8>, dst: Place, bits: u64) {
+    if dst.kind is .Unit { return }
+    immediate(mut code, 0, (bits & 0xffffffff).to_u32())
+    if wide(dst.kind) { immediate(mut code, 1, (bits >> 32).to_u32()) }
+    save(mut code, dst, 0)
+}
+
+priv fn call(mut image: Image, move callee: Callee) {
+    image.calls.push(Call { offset: image.text.len().to_u32(), callee: move callee })
+    image.text.push_u16_le(0xf7ff) // BL . with R_ARM_THM_CALL
+    image.text.push_u16_le(0xfffe)
+}
+
+@derive(Copy)
+priv struct Jump { pub offset: u64, pub block: u32 }
+
+priv fn jump(mut code: Vec<u8>, mut jumps: Vec<Jump>, block: u32) {
+    jumps.push(Jump { offset: code.len(), block })
+    code.push_u32_le(0)
+}
+
+/// B.W T4 is relative to PC + 4. Its signed byte displacement is
+/// S:I1:I2:imm10:imm11:0, with J1/J2 the complemented XORs of I1/I2 and S.
+priv fn patch_jump(mut code: Vec<u8>, offset: u64, target: u64) fails { Refusal } {
+    let pc = offset + 4
+    if target + 0x1000000 < pc || target >= pc + 0x1000000 || target % 2 != 0 {
+        fail Refusal { reason: "Thumb branch out of range" }
+    }
+    let delta = target.wrapping_sub(pc)
+    let s = (delta >> 24) & 1
+    let j1 = 1 ^ s ^ ((delta >> 23) & 1)
+    let j2 = 1 ^ s ^ ((delta >> 22) & 1)
+    let first = 0xf000u64 | (s << 10) | ((delta >> 12) & 1023)
+    let second = 0x9000u64 | (j1 << 13) | (j2 << 11) | ((delta >> 1) & 2047)
+    code.put_u16_le(offset, first.to_u16())
+    code.put_u16_le(offset + 2, second.to_u16())
+}

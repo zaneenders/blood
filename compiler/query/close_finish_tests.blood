@@ -720,12 +720,13 @@ test "close_check_dirty_runtime enforces CCall UTF-8 checks on StringPool sinks 
     let d2: Vec<u64> = [2u64]
     let d3: Vec<u64> = [3u64]
 
-    assert !close_check_dirty_runtime(units.view_of(), d0.view_of(), rt_empty.view_of(), nominals)
-    assert close_check_dirty_runtime(units.view_of(), d0.view_of(), rt_utf8.view_of(), nominals)
-    assert close_check_dirty_runtime(units.view_of(), d1.view_of(), rt_empty.view_of(), nominals)
-    assert !close_check_dirty_runtime(units.view_of(), d2.view_of(), rt_empty.view_of(), nominals)
-    assert close_check_dirty_runtime(units.view_of(), d2.view_of(), rt_utf8.view_of(), nominals)
-    assert close_check_dirty_runtime(units.view_of(), d3.view_of(), rt_empty.view_of(), nominals)
+    assert !close_check_dirty_runtime(.X86_64Linux, units.view_of(), d0.view_of(), rt_empty.view_of(), nominals)
+    assert !close_check_dirty_runtime(.CortexM33, units.view_of(), d0.view_of(), rt_empty.view_of(), nominals)
+    assert close_check_dirty_runtime(.X86_64Linux, units.view_of(), d0.view_of(), rt_utf8.view_of(), nominals)
+    assert close_check_dirty_runtime(.X86_64Linux, units.view_of(), d1.view_of(), rt_empty.view_of(), nominals)
+    assert !close_check_dirty_runtime(.X86_64Linux, units.view_of(), d2.view_of(), rt_empty.view_of(), nominals)
+    assert close_check_dirty_runtime(.X86_64Linux, units.view_of(), d2.view_of(), rt_utf8.view_of(), nominals)
+    assert close_check_dirty_runtime(.X86_64Linux, units.view_of(), d3.view_of(), rt_empty.view_of(), nominals)
 }
 
 /// With no twins or dispatch, `def_rows` reuses each non-`Const` row's `defs` id instead of
@@ -850,9 +851,17 @@ priv fn cft_type_final(h: blood.Hash, move types: Vec<compiler.BirTypeNode>) -> 
     FinalUnit { id: blood.link.unit_id_of(lu), content: h, unit: lu }
 }
 
+test "Cortex-M33 accepts layout-only buffer references in fresh and incremental links" {
+    let units: Vec<FinalUnit> = [cft_type_final(cft_hash(9510), [compiler.BirTypeNode.Unit, compiler.BirTypeNode.Buf { elem: 0 }])?]
+    let (bound, names) = finish_bind_runtime(.CortexM33, units, Map.new(), [], Map.new())?
+    assert bound.len() == 0 && names.len() == 0
+    assert close_check_dirty_runtime(.CortexM33, units.view_of(), [0], [], Map.new())
+    assert !close_check_dirty_runtime(.X86_64Linux, units.view_of(), [0], [], Map.new())
+}
+
 test "finish_bind_runtime reports missing runtime for RuntimeCell types and accepts Shared" {
     let slab = cft_type_final(cft_hash(9501), [compiler.BirTypeNode.Unit, compiler.BirTypeNode.RuntimeCell { kind: compiler.RuntimeCellKind.SlabArena, elem: 0 }])?
-    assert try { let _ = finish_bind_runtime([slab], Map.new(), [], Map.new())?; false } catch {
+    assert try { let _ = finish_bind_runtime(.X86_64Linux, [slab], Map.new(), [], Map.new())?; false } catch {
         CloseFinishFault.MissingRuntime { missing } => missing == ["std.rt.slab_free"] && !missing.contains("std.rt.buf_flush")
         CloseFinishFault.InvalidTarget { .. } => false
         CloseFinishFault.EmptyTests => false
@@ -868,7 +877,7 @@ test "finish_bind_runtime reports missing runtime for RuntimeCell types and acce
     assert want_buf_glue.contains("std.rt.buf_copy_val_aligned") && want_buf_glue.contains("std.rt.buf_free_sized") && !want_buf_glue.contains("std.rt.buf_flush")
     for kind in [compiler.RuntimeCellKind.Channel, compiler.RuntimeCellKind.Sink] {
         let fu = cft_type_final(cft_hash(9502), [compiler.BirTypeNode.Unit, compiler.BirTypeNode.RuntimeCell { kind, elem: 0 }])?
-        assert try { let _ = finish_bind_runtime([fu], Map.new(), [], Map.new())?; false } catch {
+        assert try { let _ = finish_bind_runtime(.X86_64Linux, [fu], Map.new(), [], Map.new())?; false } catch {
             CloseFinishFault.MissingRuntime { missing } => missing == want_buf_glue && !missing.contains("std.rt.buf_flush")
             CloseFinishFault.InvalidTarget { .. } => false
             CloseFinishFault.EmptyTests => false
@@ -882,7 +891,7 @@ test "finish_bind_runtime reports missing runtime for RuntimeCell types and acce
         }
     }
     let shared = cft_type_final(cft_hash(9503), [compiler.BirTypeNode.Unit, compiler.BirTypeNode.RuntimeCell { kind: compiler.RuntimeCellKind.Shared, elem: 0 }])?
-    let (rt_out, by_name) = finish_bind_runtime([shared], Map.new(), [], Map.new())?
+    let (rt_out, by_name) = finish_bind_runtime(.X86_64Linux, [shared], Map.new(), [], Map.new())?
     assert rt_out.len() == 0 && by_name.len() == 0
 }
 
@@ -968,7 +977,7 @@ test "finish_bind_runtime fails closed on an enum nominal with OOB field type" {
     let fu = cft_type_final(h, [compiler.BirTypeNode.Unit, compiler.BirTypeNode.Enum { def: 0 }])?
     fu.content = cft_hash(9699)
     let want_item = blood.query.finish_item(Option<compiler.SymbolName>.None, cft_hash(9699))
-    assert try { let _ = finish_bind_runtime([fu], Map.new(), [], noms)?; false } catch {
+    assert try { let _ = finish_bind_runtime(.X86_64Linux, [fu], Map.new(), [], noms)?; false } catch {
         CloseFinishFault.Malformed { item, at } => item == want_item && at == 0
         CloseFinishFault.InvalidTarget { .. } => false
         CloseFinishFault.EmptyTests => false
@@ -987,7 +996,7 @@ test "close_check_dirty_runtime requires runtime for RuntimeCell kinds and fails
         let fu = cft_type_final(cft_hash(9801), [compiler.BirTypeNode.Unit, compiler.BirTypeNode.RuntimeCell { kind, elem: 0 }])?
         let rt_id = fu.id
         let units: Vec<FinalUnit> = [fu]
-        assert !close_check_dirty_runtime(units.view_of(), [0], [], Map.new())
+        assert !close_check_dirty_runtime(.X86_64Linux, units.view_of(), [0], [], Map.new())
         let supplied: Vec<FinalRuntime> = if kind is compiler.RuntimeCellKind.SlabArena {
             [FinalRuntime { name: "std.rt.slab_free", id: rt_id, unit_index: 0 }]
         } else {
@@ -996,10 +1005,10 @@ test "close_check_dirty_runtime requires runtime for RuntimeCell kinds and fails
                 FinalRuntime { name: "std.rt.buf_free_sized", id: rt_id, unit_index: 0 },
             ]
         }
-        assert close_check_dirty_runtime(units.view_of(), [0], supplied.view_of(), Map.new())
+        assert close_check_dirty_runtime(.X86_64Linux, units.view_of(), [0], supplied.view_of(), Map.new())
     }
     let shared = cft_type_final(cft_hash(9802), [compiler.BirTypeNode.Unit, compiler.BirTypeNode.RuntimeCell { kind: compiler.RuntimeCellKind.Shared, elem: 0 }])?
-    assert close_check_dirty_runtime([shared], [0], [], Map.new())
+    assert close_check_dirty_runtime(.X86_64Linux, [shared], [0], [], Map.new())
 
     let h = cft_hash(9803)
     let id = blood.link.layout_id_content(h)
@@ -1013,5 +1022,5 @@ test "close_check_dirty_runtime requires runtime for RuntimeCell kinds and fails
     let noms = Map.new<blood.link.LayoutId, blood.link.NominalLayout>()
     noms.insert(id, oob)
     let enum_fu = cft_type_final(h, [compiler.BirTypeNode.Unit, compiler.BirTypeNode.Enum { def: 0 }])?
-    assert !close_check_dirty_runtime([enum_fu], [0], [], noms)
+    assert !close_check_dirty_runtime(.X86_64Linux, [enum_fu], [0], [], noms)
 }

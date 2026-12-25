@@ -1,0 +1,60 @@
+namespace blood.thumb2
+
+test "Thumb-2 MOVW and MOVT scatter every immediate field" {
+    let code: Vec<u8> = []
+    immediate(mut code, 0, 0x9876abcd)
+    immediate(mut code, 2, 255)
+    assert code.len() == 10
+    assert std.bytes.load_u32_le(code.view_of(), 0) == 0x30cdf64a
+    assert std.bytes.load_u32_le(code.view_of(), 4) == 0x0076f6c9
+    assert std.bytes.load_u16_le(code.view_of(), 8) == 0x22ff
+}
+
+test "Thumb-2 wide branches account for the PC bias and signed range" {
+    let code = Vec.filled<u8>(8, 0)
+    patch_jump(mut code, 0, 6)?
+    patch_jump(mut code, 4, 0)?
+    assert std.bytes.load_u32_le(code.view_of(), 0) == 0xb801f000
+    assert std.bytes.load_u32_le(code.view_of(), 4) == 0xbffcf7ff
+    patch_jump(mut code, 0, 0x1000002)?
+    assert std.bytes.load_u32_le(code.view_of(), 0) == 0x97fff3ff
+    assert try { patch_jump(mut code, 0, 0x1000004)?; false } catch { Refusal { .. } => true }
+    assert try { patch_jump(mut code, 0, 1)?; false } catch { Refusal { .. } => true }
+}
+
+test "Thumb-2 AAPCS32 aligns argument pairs and refuses stack arguments" {
+    let next = 0u16
+    assert argument_register(mut next, .Int(.U32))? == 0
+    assert argument_register(mut next, .Int(.U64))? == 2
+    assert next == 4
+    assert try { let _ = argument_register(mut next, .Int(.I32))?; false } catch { Refusal { .. } => true }
+}
+
+test "Thumb-2 static archive indexes public symbols and relocates Thumb calls" {
+    let image = Image {
+        text: [112, 71, 255, 247, 254, 255, 255, 247, 254, 255, 112, 71],
+        functions: [
+            Function { export: .None, start: 0, size: 2 },
+            Function { export: .Some("first"), start: 2, size: 8 },
+            Function { export: .Some("next"), start: 10, size: 2 },
+        ],
+        calls: [Call { offset: 2, callee: .Local(0) }, Call { offset: 6, callee: .External("board_tick") }],
+    }
+    let buf = static_library(image)?
+    let data = buf.view_of()
+    assert std.bytes.load_u32_be(data, 68) == 2
+    let member = std.bytes.load_u32_be(data, 72).to_u64()
+    assert member == 92 && member == std.bytes.load_u32_be(data, 76).to_u64()
+    let obj = member + 60
+    assert std.bytes.load_u32_le(data, obj) == 0x464c457f
+    assert std.bytes.load_u16_le(data, obj + 18) == 40
+    let sections = obj + std.bytes.load_u32_le(data, obj + 32).to_u64()
+    let rel = obj + std.bytes.load_u32_le(data, sections + 2 * 40 + 16).to_u64()
+    let syms = obj + std.bytes.load_u32_le(data, sections + 5 * 40 + 16).to_u64()
+    assert std.bytes.load_u32_le(data, rel) == 2
+    assert std.bytes.load_u32_le(data, rel + 4) == 0x20a
+    assert std.bytes.load_u32_le(data, rel + 8) == 6
+    assert std.bytes.load_u32_le(data, rel + 12) == 0x50a
+    assert std.bytes.load_u32_le(data, syms + 3 * 16 + 4) == 3
+    assert std.bytes.load_u32_le(data, syms + 4 * 16 + 4) == 11
+}

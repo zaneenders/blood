@@ -243,10 +243,10 @@ priv fn library_canonical(units: Vec<LinkUnit>) -> bool {
 /// not match, names it in `LinkedBir.gaps`, and skips the runtime-table checks only a native binary
 /// needs, so only a test reaching it leaves the VM. A failed proof settles neither way: it fails
 /// every link, because no run may enter a function whose ownership or bounds proof did not hold.
-/// Only `Gap` skips the runtime-table checks: a `--cdylib` or deriver (`EntryAbi.Library`) link that
-/// omits a `std.rt` helper its module needs fails like any other build.
+/// `Interpreted` checks every body and call like `Refuse`. For a bare-metal
+/// compile-time library the VM supplies primitive operations without target runtime bindings.
 @derive(Copy)
-pub enum UnitFaults { Refuse, Gap }
+pub enum UnitFaults { Refuse, Gap, Interpreted }
 
 /// Function `func` (an index in the module's `functions`) that a `UnitFaults.Gap` link stubbed, and why.
 pub struct UnitGap { func: u32, what: str }
@@ -533,7 +533,7 @@ priv fn check_link_call_abis(mut m: compiler.BirModule, mut frames: Vec<Vec<u8>>
 /// unverified proof is never stubbed and always fails the link.
 pub fn link_bir_named(units: Vec<LinkUnit>, all: blood.Sigs, consts: Vec<blood.Baked>, inits: Vec<ConstInit>, runtime: Vec<RtBinding>, target: str, abi: compiler.EntryAbi, entry: Option<blood.Hash>, linear: LinearPolicy, faults: UnitFaults) -> LinkedBir fails { blood.Unsupported, std.Malformed, compiler.InvalidBir, compiler.BodyGap, RtMissing } {
     let tolerant = faults is UnitFaults.Gap
-    if compiler.target_from_triple(target) is .None { fail link_stop(LinkStop.BadTarget) }
+    let .Some(machine) = compiler.target_from_triple(target) else { fail link_stop(LinkStop.BadTarget) }
     let def_rows = hash_rows(all.defs)
     let library = abi is compiler.EntryAbi.Library
     let entry_id = resolve_link_entry(units, all, def_rows, entry, library)?
@@ -547,8 +547,9 @@ pub fn link_bir_named(units: Vec<LinkUnit>, all: blood.Sigs, consts: Vec<blood.B
     let frames = place_link_units(units, order, mut m, mut hashes, mut strings_ix)?
     let env_work = all.clone()
     complete_value_tables_mut(units, consts, inits, mut env_work, mut def_rows, linear, mut m, mut hashes)?
+    let vm_only = faults is .Interpreted && machine is .CortexM33 && library && runtime.len() == 0
     try { rt_attach_named(runtime, mut m, hashes)? } catch {
-        RtMissing { names, gap } => if tolerant { () } else { fail RtMissing { names, gap } }
+        RtMissing { names, gap } => if tolerant || vm_only { () } else { fail RtMissing { names, gap } }
         _ => ?
     }
     m.entry = intern_hash(mut hashes, entry_id)

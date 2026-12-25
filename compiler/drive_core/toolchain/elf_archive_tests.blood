@@ -226,3 +226,10 @@ test "elf staticlib: builds deterministic plain and prefixed archives and links 
         assert exit_code(ran.status) == 0u32 && ran.stdout.contains("OK")
     }
 }
+
+test "Cortex-M33 checks unresolved runtime hooks while leaving firmware and EABI calls to the board" {
+    assert cortex_m33_runtime_ref("module.o:\nHAL_GetTick\n__aeabi_uidiv\nmemcpy\n") is .None
+    assert cortex_m33_runtime_ref("module.o:\n__blood_heap_bytes\n") == .Some("__blood_heap_bytes")
+    assert cortex_m33_runtime_ref("__emutls_get_address\n") is .Some(_)
+    assert cortex_m33_runtime_ref("__aeabi_read_tp\n") is .Some(_)
+}

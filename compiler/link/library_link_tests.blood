@@ -100,8 +100,8 @@ pub fn library_caller(caller: blood.Hash) -> blood.Unit fails { std.Malformed } 
     blood.Unit { hash: caller, strings, body, types: [compiler.BirTypeNode.Unit], refs: [blood.UnitRef.Here, blood.UnitRef.Here, blood.UnitRef.Here], type_args: [] }
 }
 
-/// A library slice that names a `Str` type needs the `std.rt` string glue at link time. Only the
-/// test VM's `UnitFaults.Gap` may skip that check; a real `--cdylib` link must fail loudly.
+/// A library slice that names a `Str` type needs string helpers for native use.
+/// An interpreted Cortex-M33 deriver gets those operations from the compiler VM.
 test "a library link without std.rt fails on a missing helper instead of shipping a broken link" {
     let h = blood.Hash { a: 631, b: 0, c: 0, d: 0 }
     let str_unit = blood.Unit { types: [compiler.BirTypeNode.Unit, compiler.BirTypeNode.Str], ..library_unit(h)? }
@@ -112,6 +112,17 @@ test "a library link without std.rt fails on a missing helper instead of shippin
         false
     } catch { RtMissing { names, .. } => names.len() > 0, _ => ? }
     assert refused
+    let m33 = compiler.target_profile(.CortexM33).triple()
+    assert try {
+        let _ = link_bir_named(units, env, [], [], [], m33, .Library, .None, .AllowWithProof, .Refuse)?
+        false
+    } catch { RtMissing { names, .. } => names.len() > 0, _ => ? }
+    let interpreted = link_bir_named(units, env, [], [], [], m33, .Library, .None, .AllowWithProof, .Interpreted)?
+    assert interpreted.gaps.len() == 0 && interpreted.wire.module.runtime.len() == 0
+    assert try {
+        let _ = link_bir_named(units, env, [], [], [], "x86_64-unknown-linux-gnu", .Library, .None, .AllowWithProof, .Interpreted)?
+        false
+    } catch { RtMissing { names, .. } => names.len() > 0, _ => ? }
     let tolerant = link_bir_named(units, env, [], [], [], "x86_64-unknown-linux-gnu", compiler.EntryAbi.Library, Option.None, LinearPolicy.AllowWithProof, UnitFaults.Gap)?
     assert tolerant.gaps.len() == 0
 }

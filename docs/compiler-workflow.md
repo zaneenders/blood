@@ -86,8 +86,10 @@ blood load --stage-only .
 | `--emit ir` | LLVM IR and a script that builds it with Clang alone |
 | `--target TRIPLE` | Build for another platform |
 
-Static libraries build for Linux (GNU and musl) and for Apple arm64: macOS 15, iOS 17, Mac Catalyst 17,
-tvOS 17, visionOS 1 and watchOS 26 (10 in the simulator), or newer.
+Static libraries build for Linux (GNU and musl), Apple arm64 and
+[Cortex-M33 with hard float](guide/ffi.md#cortex-m33-experimental). The Apple deployment minimums
+are macOS 15, iOS 17, Mac Catalyst 17, tvOS 17, visionOS 1 and watchOS 26 (10 in the simulator).
+For bare metal, use `--target cortex-m33 --emit staticlib` and link the archive into your firmware.
 
 ## Look things up
 

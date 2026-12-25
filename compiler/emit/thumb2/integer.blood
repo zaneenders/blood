@@ -1,0 +1,234 @@
+namespace blood.thumb2
+
+// Branch over UDF when the arithmetic check succeeded. On the Pico 2,
+// checked failures and explicit traps reach the board's fault handler.
+priv fn require_flag(mut code: Vec<u8>, condition: u16) {
+    code.push_u16_le(0xd000 | (condition << 8))
+    code.push_u16_le(0xde00)
+}
+
+priv fn compare(mut code: Vec<u8>, op: compiler.BirBinOp, ty: Kind) {
+    let condition: u16 = 0
+    if op is .Eq | .Ne {
+        if wide(ty) {
+            code.push_u16_le(0x4050) // eors r0,r2
+            code.push_u16_le(0x4059) // eors r1,r3
+            code.push_u16_le(0x4308) // orrs r0,r1
+        } else { code.push_u16_le(0x4290) } // cmp r0,r2
+        if op is .Ne { condition = 1 }
+    } else {
+        // A low-word compare feeds the borrow into the high subtraction.
+        // Only C or N/V matter here. Swap for > and <= to avoid testing Z.
+        let swap = op is .Gt | .Le
+        code.push_u16_le(if swap { 0x4282 } else { 0x4290 })
+        if wide(ty) { code.push_u16_le(if swap { 0x418b } else { 0x4199 }) }
+        condition = if signed(ty) { 11 } else { 3 } // LT or CC
+        if op is .Ge | .Le { condition = condition ^ 1 }
+    }
+    // Preserve the comparison flags until the conditional branch.
+    move_half(mut code, 0xf240, 0, 0)
+    code.push_u16_le(0xd000 | ((condition ^ 1) << 8))
+    code.push_u16_le(0x2001) // movs r0,#1
+}
+
+priv fn check_divisor(mut code: Vec<u8>, ty: Kind) {
+    if wide(ty) {
+        code.push_u16_le(0xea52) // orrs.w r4,r2,r3
+        code.push_u16_le(0x0403)
+    } else { code.push_u16_le(0x2a00) } // cmp r2,#0
+    require_flag(mut code, 1) // NE
+    if !signed(ty) { return }
+    // MIN divided by -1 traps for both division and remainder.
+    if wide(ty) {
+        code.push_u16_le(0xea02) // and.w r4,r2,r3
+        code.push_u16_le(0x0403)
+        code.push_u16_le(0xf114) // cmn.w r4,#1
+        code.push_u16_le(0x0f01)
+        code.push_u16_le(0xd105) // bne done
+        code.push_u16_le(0x2800) // cmp r0,#0
+    } else {
+        code.push_u16_le(0xf112) // cmn.w r2,#1
+        code.push_u16_le(0x0f01)
+    }
+    code.push_u16_le(0xd103) // bne done
+    if width(ty) == 8 {
+        code.push_u16_le(0xf110) // cmn.w r0,#128
+        code.push_u16_le(0x0f80)
+    } else if width(ty) == 16 {
+        code.push_u16_le(0xf510) // cmn.w r0,#32768
+        code.push_u16_le(0x4f00)
+    } else {
+        code.push_u16_le(if wide(ty) { 0xf1b1 } else { 0xf1b0 }) // cmp.w high,#0x80000000
+        code.push_u16_le(0x4f00)
+    }
+    require_flag(mut code, 1)
+}
+
+priv fn divide(mut image: Image, op: compiler.BirBinOp, ty: Kind) {
+    if op is .IntDivChecked | .IntRemChecked { check_divisor(mut image.text, ty) }
+    let rem = op is .IntRemChecked | .IntRemNonZero
+    if wide(ty) {
+        let name = if signed(ty) { "__aeabi_ldivmod" } else { "__aeabi_uldivmod" }
+        call(mut image, .External { name })
+        if rem {
+            image.text.push_u16_le(0x4610) // mov r0,r2
+            image.text.push_u16_le(0x4619) // mov r1,r3
+        }
+    } else {
+        image.text.push_u16_le(if signed(ty) { 0xfb90 } else { 0xfbb0 }) // sdiv/udiv r1,r0,r2
+        image.text.push_u16_le(0xf1f2)
+        if rem {
+            image.text.push_u16_le(0xfb01) // mls r0,r1,r2,r0
+            image.text.push_u16_le(0x0012)
+        } else { image.text.push_u16_le(0x4608) } // mov r0,r1
+    }
+}
+
+/// Accumulate one cross product, shifted by a word, into r7:r6:r5:r4.
+/// The function prologue already saved LR. No calls are made here.
+priv fn cross_product(mut code: Vec<u8>, lhs: u16, rhs: u16) {
+    code.push_u16_le(0xfba0 | lhs) // umull ip,lr,lhs,rhs
+    code.push_u16_le(0xce00 | rhs)
+    code.push_u16_le(0xeb15) // adds.w r5,r5,ip
+    code.push_u16_le(0x050c)
+    code.push_u16_le(0xeb56) // adcs.w r6,r6,lr
+    code.push_u16_le(0x060e)
+    code.push_u16_le(0xf147) // adc.w r7,r7,#0
+    code.push_u16_le(0x0700)
+}
+
+/// Form all four words of the product. For each negative factor subtract
+/// the other factor from the high half, then check that the high half is
+/// the sign extension (or zero extension) of the low half.
+priv fn checked_product64(mut code: Vec<u8>, ty: Kind) {
+    code.push_u16_le(0xb4f0) // push {r4-r7}
+    code.push_u16_le(0xfba0) // umull r4,r5,r0,r2
+    code.push_u16_le(0x4502)
+    code.push_u16_le(0xfba1) // umull r6,r7,r1,r3
+    code.push_u16_le(0x6703)
+    cross_product(mut code, 0, 3)
+    cross_product(mut code, 1, 2)
+    if signed(ty) {
+        code.push_u16_le(0x2900) // cmp r1,#0
+        code.push_u16_le(0xd501) // bpl over subtraction
+        code.push_u16_le(0x1ab6) // subs r6,r6,r2
+        code.push_u16_le(0x419f) // sbcs r7,r3
+        code.push_u16_le(0x2b00) // cmp r3,#0
+        code.push_u16_le(0xd501)
+        code.push_u16_le(0x1a36) // subs r6,r6,r0
+        code.push_u16_le(0x418f) // sbcs r7,r1
+        code.push_u16_le(0x17e8) // asrs r0,r5,#31
+        code.push_u16_le(0x4046) // eors r6,r0
+        code.push_u16_le(0x4047) // eors r7,r0
+    }
+    code.push_u16_le(0x433e) // orrs r6,r7
+    require_flag(mut code, 0)
+    code.push_u16_le(0x4620) // mov r0,r4
+    code.push_u16_le(0x4629) // mov r1,r5
+    code.push_u16_le(0xbcf0) // pop {r4-r7}
+}
+
+priv fn multiply(mut image: Image, op: compiler.BirBinOp, ty: Kind) {
+    if wide(ty) {
+        if op is .IntMulChecked { checked_product64(mut image.text, ty) }
+        else { call(mut image, .External("__aeabi_lmul")) }
+    } else if op is .IntMulChecked && width(ty) == 32 {
+        image.text.push_u16_le(if signed(ty) { 0xfb80 } else { 0xfba0 }) // smull/umull
+        image.text.push_u16_le(0x0102)
+        if signed(ty) {
+            image.text.push_u16_le(0xebb1) // cmp.w r1,r0,asr #31
+            image.text.push_u16_le(0x7fe0)
+        } else { image.text.push_u16_le(0x2900) }
+        require_flag(mut image.text, 0)
+    } else { image.text.push_u16_le(0x4350) } // muls r0,r2
+}
+
+priv fn shift(mut image: Image, op: compiler.BirBinOp, ty: Kind) {
+    let left = op is .ShlChecked | .ShlInRange | .ShlWrap
+    let bits = width(ty)
+    if op is .ShlChecked | .ShrChecked {
+        if wide(ty) {
+            image.text.push_u16_le(0x2b00) // cmp r3,#0
+            require_flag(mut image.text, 0)
+        }
+        image.text.push_u16_le(0x2a00 | bits) // cmp r2,#width
+        require_flag(mut image.text, 3)
+    }
+    if op is .ShlWrap | .ShrWrap {
+        image.text.push_u16_le(0xf012) // ands.w r2,r2,#(width-1)
+        image.text.push_u16_le(0x0200 | (bits - 1))
+    }
+    if wide(ty) {
+        let name = if left { "__aeabi_llsl" } else if signed(ty) { "__aeabi_lasr" } else { "__aeabi_llsr" }
+        call(mut image, .External { name })
+    } else {
+        image.text.push_u16_le(if left { 0x4090 } else if signed(ty) { 0x4110 } else { 0x40d0 })
+    }
+}
+
+priv fn check_narrow(mut code: Vec<u8>, ty: Kind) {
+    if width(ty) >= 32 { return }
+    extend(mut code, ty, 4, 0)
+    code.push_u16_le(0x4284) // cmp r4,r0
+    require_flag(mut code, 0)
+}
+
+priv fn binary(mut image: Image, op: compiler.BirBinOp, dst: Place, a: Place, b: Place) fails { Refusal } {
+    let ty = a.kind
+    if ty != b.kind || ty is .Unit { fail Refusal { reason: "noninteger binary operands" } }
+    load(mut image.text, 0, a)
+    load(mut image.text, 2, b)
+    match op {
+        .Eq | .Ne | .Lt | .Gt | .Le | .Ge => compare(mut image.text, op, ty)
+        .IntAddChecked | .IntAddWrap | .IntAddNoWrap => {
+            image.text.push_u16_le(0x1880) // adds r0,r0,r2
+            if wide(ty) { image.text.push_u16_le(0x4159) } // adcs r1,r3
+            if op is .IntAddChecked { require_flag(mut image.text, if signed(ty) { 7 } else { 3 }) }
+        }
+        .IntSubChecked | .IntSubWrap | .IntSubNoWrap => {
+            image.text.push_u16_le(0x1a80) // subs r0,r0,r2
+            if wide(ty) { image.text.push_u16_le(0x4199) } // sbcs r1,r3
+            if op is .IntSubChecked { require_flag(mut image.text, if signed(ty) { 7 } else { 2 }) }
+        }
+        .IntMulChecked | .IntMulWrap | .IntMulNoWrap => multiply(mut image, op, ty)
+        .IntDivChecked | .IntRemChecked | .IntDivNonZero | .IntRemNonZero => divide(mut image, op, ty)
+        .ShlChecked | .ShrChecked | .ShlWrap | .ShrWrap | .ShlInRange | .ShrInRange => shift(mut image, op, ty)
+        .BitAnd | .BitOr | .BitXor => {
+            let bits: u16 = if op is .BitAnd { 0x4010 } else if op is .BitOr { 0x4310 } else { 0x4050 }
+            image.text.push_u16_le(bits)
+            if wide(ty) { image.text.push_u16_le(bits + 9) }
+        }
+        _ => fail Refusal { reason: "unsupported integer binary operation" }
+    }
+    if op is .IntAddChecked | .IntSubChecked | .IntMulChecked { check_narrow(mut image.text, ty) }
+    save(mut image.text, dst, 0)
+}
+
+priv fn unary(mut code: Vec<u8>, op: compiler.BirUnaryOp, dst: Place, src: Place) fails { Refusal } {
+    load(mut code, 0, src)
+    match op {
+        .BoolNot => {
+            code.push_u16_le(0xf080) // eor r0,r0,#1
+            code.push_u16_le(1)
+        }
+        .BitNot => {
+            code.push_u16_le(0x43c0)
+            if wide(src.kind) { code.push_u16_le(0x43c9) }
+        }
+        .IntNegChecked | .IntNegWrap | .IntNegNoWrap => {
+            code.push_u16_le(0x4240) // rsbs r0,r0,#0
+            if wide(src.kind) {
+                code.push_u16_le(0xf04f) // mov.w r4,#0 (preserve carry)
+                code.push_u16_le(0x0400)
+                code.push_u16_le(0x418c) // sbcs r4,r1
+                code.push_u16_le(0x4621) // mov r1,r4
+            }
+            if op is .IntNegChecked {
+                require_flag(mut code, if signed(src.kind) { 7 } else { 2 })
+                check_narrow(mut code, src.kind)
+            }
+        }
+        _ => fail Refusal { reason: "unsupported integer unary operation" }
+    }
+    save(mut code, dst, 0)
+}

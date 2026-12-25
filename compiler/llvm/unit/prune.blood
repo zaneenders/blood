@@ -44,6 +44,7 @@ pub fn prune_target_blocks(mut f: BirFunction, types: Vec<BirTypeNode>, on: Llvm
     for bi in 0..nb { for ii in 0..f.blocks[bi].insts.len() {
         match f.blocks[bi].insts[ii].op {
             BirOp.TargetOs { dst } => {
+                if on is LlvmTarget.CortexM33 { fail BodyGap { reason: "Cortex-M33 has no OS. Remove the std.os.target() or std.os.target_os() query." } }
                 any = true
                 let ty_idx = if dst.to_u64() < n_regs { f.reg_types[dst.to_u64()].to_u64() } else { types.len() }
                 if ty_idx < types.len() && types[ty_idx] is BirTypeNode.Enum { def } {

@@ -7141,3 +7141,17 @@ test "b2685: emit_cc_flags_for_cpu includes -Werror=frame-larger-than and stderr
     let wasm = emit_cc_flags_for_cpu(blood.drive_core.EmitPurpose.Release, "wasm32-wasip1", "", blood.drive_core.LtoMode.Off)
     assert wasm.contains("-Werror=frame-larger-than")
 }
+
+test "Cortex-M33 pins FPv5 hard float across LLVM and native C, independent of host CPU" {
+    let target = blood.drive_core.CORTEX_M33.triple()
+    for purpose in [blood.drive_core.EmitPurpose.Release, blood.drive_core.EmitPurpose.Dev] {
+        let flags = cc_identity_flags(purpose, target, "apple-m1", .Thin)
+        let cc = CcIdentity { version: "clang", target: target.clone(), flags: flags.clone() }
+        let native = native_plan_flags(purpose, cc, ["-std=c11"])
+        for flag in ["-mcpu=cortex-m33", "-mthumb", "-mfpu=fpv5-sp-d16", "-mfloat-abi=hard", "-ffreestanding"] {
+            assert flags.contains(flag) && native.contains(flag)
+        }
+        assert flags.contains("--target=$target") && !flags.contains("-fPIC")
+        assert !flags.contains("-mcpu=apple-m1") && !flags.contains("-flto=thin")
+    }
+}

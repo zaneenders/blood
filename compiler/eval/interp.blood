@@ -1925,8 +1925,11 @@ priv fn eval_inst_cell_store(m: compiler.BirModule, mut bc: ByteCode, bb: u64, i
     eval_atom_write(mut h, id, move held, f, mut clk)?
 }
 
+/// Only return a valid std.os.Os variant. The bare-metal mask index is internal.
 pub fn interp_guest_os(triple: str) -> Option<u8> {
-    match compiler.target_from_triple(triple) { Option.Some(value) => Option.Some(compiler.target_os_tag(value)), Option.None => Option.None }
+    let .Some(target) = compiler.target_from_triple(triple) else { return .None }
+    if compiler.target_profile(target).os is .BareMetal { return .None }
+    .Some(compiler.target_os_tag(target))
 }
 
 pub fn interp_guest_ptr_width(triple: str) -> compiler.PtrWidth {
