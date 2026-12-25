@@ -3,6 +3,8 @@
 /// or reorders relative to another volatile access (ordering is not relative to ordinary memory).
 namespace compiler
 
+priv const WASM32_TRIPLE: str = "wasm32-unknown-unknown"
+
 priv const LINUX_X86_64_TRIPLE: str = "x86_64-unknown-linux-gnu"
 priv const LINUX_AARCH64_TRIPLE: str = "aarch64-unknown-linux-gnu"
 

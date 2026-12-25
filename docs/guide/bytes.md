@@ -1,25 +1,25 @@
 # Bytes, Slices and Text
 
-`[u8]` borrowed bytes, `Vec<u8>` owned, `std.bytes.Bytes` buffer, `str` UTF-8, `mut [u8]` writable. Slice helpers below are `std.bytes.*`.
+Take `[u8]`, build in `std.bytes.Bytes`, return `Vec<u8>` (`b.into_vec()`: no copy). `str` is UTF-8, `mut [u8]` writable. Helpers below are `std.bytes.*`.
 
 ## Views and slices
 - `b"..."` is fixed `[u8; N]`, filling `Vec<u8>`/`[u8; N]`. Arrays, `str`, `Vec<T>`, `Bytes` auto-borrow to `[u8]` params (no `.view_of()`); `mut [T; N]` -> `mut [T]`.
 - `d[a..b]`, `xs[..2]`, `xs[1..]`. `Bytes`: `Bytes.view_range(from, to)`, `b.slice_mut(from, to)` (`0, b.len()` = all). `[u8]` has `std.bytes` dot-calls, e.g. `d.find_byte(0, d.len(), '\n')`.
 
 ## Ownership and copies
-Zero-RC, one owner. 64-bit `buf<T>`: 24B `{ptr,len,cap}`; `str` 24B, up to 23B inline. Read params borrow; `.clone()` copies heap (inline/static is free); slices cannot outlive the lender; `Bytes` frees at scope exit.
+One owner. 64-bit `buf<T>`: 24B `{ptr,len,cap}`; `str` 24B, up to 23B inline. Read params borrow; `.clone()` copies heap (inline/static is free); slices cannot outlive the lender. A value is freed after its last use, not at the end of its block, and an address that C holds isn't a use: `defer keep(v)`, with `priv fn keep<T>(_v: T) {}`, keeps `v` until the block ends.
 - `d[a..b]`, `view_of()`: borrow. To write, `Vec`/`buf` have `view_of_mut()`, `Bytes` has `slice_mut(from, to)`.
 - `Bytes.from_vec(move v)` / `b.into_vec()`: transfer, zero copy.
 - `b.to_str()` / `to_str_range(a, b)`: validate UTF-8, owned `str`; fails `Malformed { at }`. `Bytes.into_str(move b)`: validates, transfers storage, no copy.
 - `to_str(d)` / `std.text.from_utf8_slice(d)`: validate `fails { std.Malformed }`, copy. `std.text.from_utf8_lossy(d)`: owned `str`, invalid -> U+FFFD. `of_str(s)`: `str` -> bytes.
 
 ## Bytes and UTF-8
-`Bytes.with_capacity(n)` has `len == 0`; `Bytes.zeroed(n)` zeroes `0..n`. `b.resize(new_len, fill)` grows/shrinks in place; `clear()`. Append `push_byte`, `push_bytes(d[a..b])`, `push_str`, `push_u64`; read `view_of()`.
-- `validate_utf8(d) fails { std.Malformed }`: allocation-free, SIMD. `Fs.read_text` fails `Malformed` on non-UTF-8; use `from_utf8_lossy` or `[u8]`.
+`Bytes.with_capacity(n)` has `len == 0`; `Bytes.zeroed(n)` zeroes `0..n`. `b.resize(new_len, fill)` fills new bytes; `clear()`. Append `push_byte`, `push_bytes(d[a..b])`, `push_str`, `push_u64`; read `view_of()`.
+- `validate_utf8(d) fails { std.Malformed }`: no alloc, SIMD. `Fs.read_text` fails `Malformed` on non-UTF-8; use `from_utf8_lossy` or `[u8]`.
 
 ## Scan and compare
 `[from, to)` needs `from <= to <= d.len()`: `find_byte(d, from, to, b)` and `find(d, from, to, needle)` return absolute `u64` or `to`.
-- Lines: `let at: u64 = 0`; `while at < src.len()`; `let end = next_line(src, mut at)`; read `src[start..end]` (strips LF and one CR, keeps empty lines; no alloc/needs/fails).
+- Lines: `let at: u64 = 0`; `while at < src.len()`; `let start = at`; `let end = next_line(src, mut at)`; read `src[start..end]` (strips LF and one CR, keeps empty lines; no alloc/needs/fails).
 - `cmp(a, b) -> std.Ordering`, `common_prefix_len(a, b) -> u64`; `str` auto-borrows.
 
 ## Raw I/O

@@ -627,7 +627,15 @@ priv fn k2_resolve_dot_site(defs: Vec<K2Def>, by_id: Map<blood_core.DefId, u64>,
     fctx.site_state[site_idx] = .Done
 }
 
-priv fn k2_populate_dot_row(mut defs: Vec<K2Def>, by_id: Map<blood_core.DefId, u64>, by_stem: Map<blood.Hash, u64>, mut ix: K2DotIndex, fi: u64) {
+/// Populates dot-call candidates for `fi` and returns whether
+/// `fctx.fallback_wide` triggered so the caller can fall back to the full catalog scan.
+priv fn k2_populate_dot_row_checked(
+    mut defs: Vec<K2Def>,
+    by_id: Map<blood_core.DefId, u64>,
+    by_stem: Map<blood.Hash, u64>,
+    mut ix: K2DotIndex,
+    fi: u64,
+) -> bool {
     let has_dot = false
     for o in defs[fi].open {
         if o is blood.Open.DotCall { expr, member } && (!blood.builtin_copy_member(member) || k2_is_static_dot_call(defs, by_id, fi, expr)) {
@@ -635,7 +643,7 @@ priv fn k2_populate_dot_row(mut defs: Vec<K2Def>, by_id: Map<blood_core.DefId, u
             break
         }
     }
-    if !has_dot { return }
+    if !has_dot { return false }
     let fctx = k2_prepare_def_ctx(defs, by_id, by_stem, fi)
     for sidx in 0..fctx.dot_exprs.len() {
         k2_resolve_dot_site(defs, by_id, mut ix, mut fctx, sidx, 0)
@@ -652,6 +660,11 @@ priv fn k2_populate_dot_row(mut defs: Vec<K2Def>, by_id: Map<blood_core.DefId, u
     }
     defs[fi].dots = all_dots
     defs[fi].dot_sites = sites
+    fctx.fallback_wide
+}
+
+priv fn k2_populate_dot_row(mut defs: Vec<K2Def>, by_id: Map<blood_core.DefId, u64>, by_stem: Map<blood.Hash, u64>, mut ix: K2DotIndex, fi: u64) {
+    let _ = k2_populate_dot_row_checked(mut defs, by_id, by_stem, mut ix, fi)
 }
 
 /// Reconstructs open dot-call candidates (`K2Def.dots` and per-call `K2Def.dot_sites`) over the
@@ -705,4 +718,52 @@ priv fn k2_ensure_user_dots(mut read: K2Read) {
         }
     }
     read.dot_index = .Some(move ix)
+}
+
+/// Whether row `fi`'s current `dots` list contains a candidate whose target resolves into
+/// `target_set`.
+priv fn k2_row_has_dot_for_targets(read: K2Read, fi: u64, target_set: Set<u64>) -> bool {
+    for dc in read.defs[fi].dots {
+        if k2_dot_target_row(read.by_id, read.by_stem, dc.target) is .Some(to)
+            && target_set.contains(to)
+        {
+            return true
+        }
+    }
+    false
+}
+
+/// Whether `fi` already has dot-call candidates populated (bounds-checked against `dots_done`).
+priv fn k2_row_dots_done(read: K2Read, fi: u64) -> bool {
+    fi < read.dots_done.len() && read.dots_done[fi]
+}
+
+/// Populate dot-call candidates only for `rows`, leaving other rows' `dots_done` flags false so
+/// later wider queries still resolve them.
+priv fn k2_ensure_dots_for_rows(mut read: K2Read, rows: [u64]) {
+    let any = for fi in rows { if !k2_row_dots_done(read, fi) { break true } } else { false }
+    if !any { return }
+    let ix = k2_take_or_build_dot_index(mut read)
+    for fi in rows {
+        if !read.dots_done[fi] {
+            read.dots_done[fi] = true
+            k2_populate_dot_row(mut read.defs, read.by_id, read.by_stem, mut ix, fi)
+        }
+    }
+    read.dot_index = .Some(move ix)
+}
+
+/// Populate dot-call candidates only for rows that contain an open `DotCall` naming one of
+/// `members` or a stored candidate targeting `target_set`.
+priv fn k2_ensure_dots_for_members(mut read: K2Read, members: Set<str>, target_set: Set<u64>) {
+    let matching: Vec<u64> = []
+    for fi in 0..read.defs.len() {
+        if k2_row_dots_done(read, fi) { continue }
+        let has_open = for o in read.defs[fi].open {
+            if o is blood.Open.DotCall { member, .. } && members.contains_str(member) { break true }
+        } else { false }
+        let wants = has_open || k2_row_has_dot_for_targets(read, fi, target_set)
+        if wants { matching.push(fi) }
+    }
+    if matching.len() > 0 { k2_ensure_dots_for_rows(mut read, matching.view_of()) }
 }

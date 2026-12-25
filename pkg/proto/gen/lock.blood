@@ -4,7 +4,7 @@
 /// sorted imports, messages, fields, `oneof`s, enums, reserved ranges/names, services, methods,
 /// and `deprecated` flags) in deterministic canonical order, keyed by a SHA-256 digest over the
 /// compact `std.json.encode` payload so tampering or accidental hand edits fail closed.
-namespace proto.gen;
+namespace proto.gen
 
 priv const LOCK_VERSION: u32 = 1
 pub const LOCK_FILE: str = "proto.lock"
@@ -100,6 +100,8 @@ pub struct LockFile {
     pub enums: Vec<LockEnum>,
     pub messages: Vec<LockMessage>,
     pub services: Vec<LockService>,
+    // Keep the digest of files without a deprecation unchanged.
+    @std.Json(omit_empty: true) pub deprecated: Option<bool> = .None,
 }
 
 @derive(std.Json)
@@ -287,6 +289,7 @@ pub fn build_lock(schema: Schema, options: EmitProtoOptions) -> ProtoLock {
             path: f.path.clone(),
             package: f.package.clone(),
             syntax: lock_syntax_name(options.syntax),
+            deprecated: if f.deprecated { .Some(true) } else { .None },
             imports,
             public_imports,
             enums,

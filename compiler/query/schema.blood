@@ -8,6 +8,8 @@ pub struct SigShellRow {
     row: FrontSigRow
     facts: Option<blood.NominalShellFacts> = .None
     interpolator: bool = false
+    /// OSes where this function supplies its C name. The candidate index spans all targets.
+    target_mask: u8 = 255
     derived_companion: bool = false
     derived_primary: Option<blood_core.DefId> = .None
     is_private: bool = false
@@ -77,6 +79,7 @@ priv fn demand_only(phase: blood_core.Phase) -> bool {
 priv fn lazy_facet(key: blood_core.OutputKey) -> bool {
     key.facet is .DevInput | .LinkInputs ||
         (key.provider.phase is .Check && key.facet is .TypedCore) ||
+        (key.provider.phase is .Access && key.facet is .CheckedUnit | .ControlFlowLoan) ||
         (key.provider.phase is .Instance && key.facet is .CheckedUnit | .Body | .Abi | .Failure)
 }
 
@@ -180,6 +183,12 @@ pub struct QueryRequest {
     borrow_dir: Option<str> = .None
     /// Pre-commit `std` genesis delta from a cold `gen 0 -> 1` staged commit. Never part of seal coverage.
     staged_genesis: Option<StagedGenesis> = .None
+    /// Pre-edit pin for `gen >= 1` edits originating from an unaccepted staged-only head against
+    /// the workspace cache root (leave `.None` on fresh overlays and `selected` / `selected-build`
+    /// caches). Never part of seal coverage; `seed_std` skips seeding whenever `cache.opened`
+    /// already holds an unprefixed seal in the same branch scope (regardless of `domains`/`ban` or
+    /// generation), guarding the workspace `HEAD` while allowing sequential scoped checks to re-seed.
+    staged_from: Option<CacheStamp> = .None
     checkout: Option<blood_core.ContentDigest> = .None
     catalog: Option<blood_core.ContentDigest> = .None
     mode: CacheMode
@@ -252,22 +261,6 @@ priv fn runtime_target_key() -> blood_core.InputKey {
 
 priv fn runtime_target<R: blood_core.Reads>(mut ctx: R) -> Vec<RuntimeRoot> fails { blood_core.ReadFault } {
     decode_answer<Vec<RuntimeRoot>>(required(mut ctx, .Input(runtime_target_key()))?)?
-}
-
-/// The `Environment` root pinning the comptime configuration stamp
-/// (`blood.comptime.comptime_mode_stamp`) every request runs under. `copy_parameters` derives it
-/// from the process, never the caller, and every producer a mode can change (deriver programs,
-/// `@derive` expansion, constant baking) reads it, so a VM, native or diff answer never answers
-/// another mode or optimization flag (`BLOOD_COMPTIME_OPT`).
-pub fn comptime_mode_key() -> blood_core.InputKey {
-    blood_core.InputKey { subject: .Root(blood_core.digest("b2.query.comptime-mode.v3", b"mode")), kind: .Environment }
-}
-
-/// Observe the pinned comptime stamp, refusing a pin that disagrees with this process's stamp.
-priv fn comptime_mode_read<R: blood_core.Reads>(mut ctx: R) fails { blood_core.ReadFault } {
-    let stamp = decode_answer<Vec<u8>>(required(mut ctx, .Input(comptime_mode_key()))?)?
-    let want = blood.comptime.comptime_mode_stamp()
-    if !stamp.view_of().eq(want.view_of()) { fail blood_core.ReadFault.Inconsistent }
 }
 
 @derive(Eq, Copy)

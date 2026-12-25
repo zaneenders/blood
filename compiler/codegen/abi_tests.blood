@@ -796,7 +796,8 @@ test "scalar-only direct call stays nocapture for absent and stub callees while 
     m_cap.functions = [BirFunctionEntry { def: 999, function: capturing_999 }]
     let cap_memo = abi_memo(m_cap)
     assert body_nocapture(m_cap, mut cap_memo, clean_scalars.clone())
-    // c94: scalar-only direct calls return before callee lookup, skipping cycle, depth-cap, and memo tracking.
+    // Scalar-only direct calls return before callee lookup, skipping cycle,
+    // depth-cap, and memo tracking.
     let cyc_scalar: Vec<u32> = [999u32]
     assert !body_captures_pointers(m_cap, mut cap_memo, clean_scalars.clone(), mut cyc_scalar)
     let self_scalar = abinc_fn(
@@ -1325,6 +1326,37 @@ test "mark_words rounds up sub-word non-scalar leaves and abi/ownership guard ou
     }
     let scan = scan_checks_rows(f, ops)
     assert scan.lookup_at(0u32, 2u64) is Option.Some(CheckState.Miss)
+}
+
+test "checks_contract detects RequiresViolation and EnsuresViolation while checks_requires stays caller-site only" {
+    let m = abinc_base_module()
+    let memo = abi_memo(m)
+    let f_empty = BirFunction {
+        def: 0u32, always_inline: false, budget: Option.None, overflow: Option.None,
+        params: [], return_type: 0u32, slots: [], reg_types: [], blocks: [],
+        uses_arena: false, fails: Option.None, wired: [], needs: [], call_caps: [], counted: Option.None,
+    }
+    assert !checks_requires(f_empty) && !checks_contract(f_empty)
+
+    let f_assert = BirFunction {
+        blocks: [BirBlock { id: 0u32, label: "", insts: [], term: BirTerminator.Trap { kind: BirTrapKind.AssertionFailed, origin: Option.None }, loop_origin: Option.None }],
+        ..f_empty.clone()
+    }
+    assert !checks_requires(f_assert) && !checks_contract(f_assert)
+
+    let f_req = BirFunction {
+        blocks: [BirBlock { id: 0u32, label: "", insts: [], term: BirTerminator.Trap { kind: BirTrapKind.RequiresViolation, origin: Option.None }, loop_origin: Option.None }],
+        ..f_empty.clone()
+    }
+    assert checks_requires(f_req) && checks_contract(f_req)
+    assert for_function(m, mut memo, f_req).caller_site
+
+    let f_ens = BirFunction {
+        blocks: [BirBlock { id: 0u32, label: "", insts: [], term: BirTerminator.Trap { kind: BirTrapKind.EnsuresViolation, origin: Option.None }, loop_origin: Option.None }],
+        ..f_empty
+    }
+    assert !checks_requires(f_ens) && checks_contract(f_ens)
+    assert !for_function(m, mut memo, f_ens).caller_site
 }
 
 test "interior_mut fast paths, val_parent reset, ty_carries_ptr leaves, and type_uninhabited flat paths" {

@@ -168,6 +168,8 @@ pub struct AbiMemo {
     callee_nocapture: Set<u32> = Set.new<u32>()
     /// Cached result of whether any struct in `BirModule.structs` uses a layout-checked `@repr`.
     priv checked_struct_repr: MemoCell = MemoCell.Unseen
+    /// Cached result of whether any struct in `BirModule.structs` is `@repr(C, nopad)`.
+    priv nopad_struct_repr: MemoCell = .Unseen
     /// Per-type cache for `inline_interior_mut_in_with` (`Include`), lazily sized to `module.types.len()`.
     priv inline_mut: LazyBuf<MemoCell> = LazyBuf.new()
     /// Per-type cache for `inline_interior_mut_in_with` (`Exclude`), lazily sized to `module.types.len()`.
@@ -363,6 +365,18 @@ pub fn has_cells(e: BirEnumDef, m: BirModule) -> bool {
 /// The tag an enum's variants are numbered in: its `@repr` integer, else the narrowest that fits.
 pub fn enum_tag_scalar(e: BirEnumDef) -> BirScalar {
     if e.repr is BirRepr.Tag { tag } { tag } else { tag_scalar(e.variants.len()) }
+}
+
+/// The scalar of a BIR register holding an extracted enum tag. An explicit signed `@repr` controls
+/// storage and C ABI, but `ExtractEnumTag` destinations are unsigned bit patterns of the same width.
+pub fn enum_tag_reg_scalar(e: BirEnumDef) -> BirScalar {
+    match enum_tag_scalar(e) {
+        BirScalar.I8 => BirScalar.U8
+        BirScalar.I16 => BirScalar.U16
+        BirScalar.I32 => BirScalar.U32
+        BirScalar.I64 => BirScalar.U64
+        scalar => scalar
+    }
 }
 
 /// Whether the written `@repr` integer, if there is one, can number every variant: a `@repr(u8)`
@@ -579,8 +593,10 @@ pub fn aggregate_fields(m: BirModule, mut memo: AbiMemo, fields: Vec<BirField>) 
 
 /// Whether every byte of `ty` belongs to a field at every depth, so a register copy of its words
 /// reads no padding: integers, floats, `str`, `buf`, slices, views and `fn` values, and records,
-/// tuples and arrays of them laid out with no hole. `bool` (an `i1` member), `()`, enums and
-/// `simd` never are. Answered once per type ([[compiler.AbiMemo]]).
+/// tuples and arrays of them laid out with no hole. `bool` (an `i1` member), `()`, `simd`, and
+/// other enums never are; the sole enum exception is an 8-byte, 8-byte-aligned
+/// [[compiler.niche_uses_payload_cell]] enum with a dense payload (e.g. `Option<Box<T>>` on
+/// 64-bit). Answered once per type ([[compiler.AbiMemo]]).
 pub fn dense_layout(m: BirModule, mut memo: AbiMemo, ty: u32) -> bool {
     let slot = ty.to_u64()
     if slot < m.types.len() { LazyBuf.ensure(mut memo.dense, m.types.len(), MemoCell.Unseen) }
@@ -615,38 +631,51 @@ pub fn dense_layout_now(m: BirModule, mut memo: AbiMemo, ty: u32) -> bool {
         }
         BirTypeNode.Struct { def } => {
             let at = memo_struct_row(memo, def) ?? return false
+            let s = m.structs[at.to_u64()]
             // Which member a C union last held is C's to know: its other bytes may be undefined.
-            if m.structs[at.to_u64()].repr is BirRepr.Union { return false }
-            let n = m.structs[at.to_u64()].fields.len()
+            if s.repr is BirRepr.Union { return false }
+            if is_std_box_struct(s.fields, s.field_ranges, m.types) { return true }
+            let n = s.fields.len()
             if n == 0 { return false }
             let idx = ensure_struct_plan(m, mut memo, def) ?? return false
             if memo.struct_plans.values_view()[idx].plan.holes != 0 { return false }
-            for i in 0..n { if !dense_layout(m, mut memo, m.structs[at.to_u64()].fields[i].ty) { break false } } else { true }
+            for i in 0..n { if !dense_layout(m, mut memo, s.fields[i].ty) { break false } } else { true }
         }
-        BirTypeNode.Unit | BirTypeNode.Bool | BirTypeNode.Enum { .. } | BirTypeNode.Simd { .. } => false
+        BirTypeNode.Enum { def } => match enum_layout(m, mut memo, def) {
+            .Some(layout) => niche_uses_payload_cell(m, mut memo, def, layout)
+                && layout.total.size == 8u64 && layout.total.align == 8u64
+                && match niche_payload_ty(m, memo, def, layout) {
+                    .Some(pay) => dense_layout(m, mut memo, pay)
+                    .None => false
+                }
+            .None => false
+        }
+        BirTypeNode.Unit | BirTypeNode.Bool | BirTypeNode.Simd { .. } => false
     }
 }
 
 /// Where each field of an aggregate sits: the one layout answer the LLVM typedefs, field
 /// addresses, baked constants, C records and `@repr(C, nopad)` read, so nothing else adds offsets.
 pub struct LayoutPlan {
-    total: TypeLayout
-    offsets: Vec<u64>
+    pub total: TypeLayout
+    pub offsets: Vec<u64>
     /// Explicit `[n x i8]` bytes before memory position `pos`: nonzero only where an `@align(N)`
     /// field sits past where LLVM's own layout would put it.
-    pads: Vec<u64>
+    pub pads: Vec<u64>
     /// Implicit padding bytes, between fields and at the tail, and the memory position the first
     /// precedes (the field count for the tail; equals the source field index when un-reordered).
-    holes: u64
-    first_hole: u64
-    hole_before: u64
+    pub holes: u64
+    pub first_hole: u64
+    pub hole_before: u64
     /// Whether the typedef ends in a zero-length `<A x i8>` aligner: `@align` raised the whole
     /// above every field's own alignment, which LLVM's layout of the members would not know.
-    aligner: bool
+    pub aligner: bool
     /// Memory-position `pos` -> source field index `src`; empty when the order is the identity
     /// `[0, 1, ..., n-1]`. `offsets` stays indexed by source field index while `pads` is indexed by
     /// memory position `pos`.
-    order: Vec<u64> = Vec.new()
+    pub order: Vec<u64> = Vec.new()
+    /// Implicit trailing padding bytes after the last field (included in `holes`).
+    pub tail_holes: u64 = 0
 }
 
 /// The alignment LLVM gives `ty` as a member: its own, except where the emitter's spelling of the
@@ -675,7 +704,7 @@ priv fn llvm_carrier_align(m: BirModule, mut memo: AbiMemo, ty: u32, f_align: u6
 /// (`aligns`, 0 for none), the whole raised to `min_align` and padded to its alignment. No
 /// fields is `{ 0, 1 }` (or `{ 0, min_align }`), as `()` is.
 pub fn plan_layout(m: BirModule, mut memo: AbiMemo, tys: Vec<u32>, aligns: Vec<u32>, min_align: u64) -> Option<LayoutPlan> {
-    plan_layout_ordered(m, mut memo, tys, aligns, Vec.new(), min_align, false)
+    plan_layout_ordered(m, mut memo, tys, aligns, Vec.new(), min_align, BirRepr.Transparent)
 }
 
 /// Stable field order for a reordered `BirRepr.Default` struct: effective alignment descending,
@@ -756,21 +785,55 @@ priv struct LayoutAcc {
     let align = if min_align > acc.align { min_align } else { acc.align }
     let size = align_up(acc.end, align) ?? return .None
     if !layout_fits_ptr(size, align, ptr) { return .None }
-    let tail = size > acc.end
-    let holes = if tail { acc.holes + (size - acc.end) } else { acc.holes }
-    let first_hole = if tail && acc.holes == 0 { acc.end } else { acc.first_hole }
-    let hole_before = if tail && acc.holes == 0 { n } else { acc.hole_before }
+    let tail_holes: u64 = if size > acc.end { size - acc.end } else { 0 }
+    let holes = acc.holes + tail_holes
+    let first_hole = if tail_holes > 0 && acc.holes == 0 { acc.end } else { acc.first_hole }
+    let hole_before = if tail_holes > 0 && acc.holes == 0 { n } else { acc.hole_before }
     let aligner = align > acc.natural
     let pads = acc.pads
-    .Some(LayoutPlan { total: TypeLayout { size, align }, offsets, pads, holes, first_hole, hole_before, aligner, order })
+    .Some(LayoutPlan { total: TypeLayout { size, align }, offsets, pads, holes, first_hole, hole_before, aligner, order, tail_holes })
 }
 
-/// Fields `tys` at their alignments (`aligns`, 0 for none), optionally auto-sorted when `reorder`
-/// is true, the whole raised to `min_align` and padded to its alignment. No fields is `{ 0, 1 }`
-/// (or `{ 0, min_align }`), as `()` is.
-priv fn plan_layout_ordered(m: BirModule, mut memo: AbiMemo, tys: Vec<u32>, aligns: Vec<u32>, field_ranges: Vec<Option<WrappingRange>>, min_align: u64, reorder: bool) -> Option<LayoutPlan> {
+/// A C record stores a transparent handle (Ptr, MutPtr, CFn) as a pointer.
+/// Blood values still carry a u64, including in ordinary structs. Count the
+/// pointer slots through fixed arrays; a nested record has its own plan.
+pub fn compact_c_words(m: BirModule, memo: AbiMemo, repr: BirRepr, ty: u32) -> Option<u64> {
+    if memo.ptr is PtrWidth.B64 || !(repr is BirRepr.C || repr is BirRepr.Union) { return .None }
+    let elem = ty
+    let count: u64 = 1
+    for _ in 0..m.types.len() {
+        if elem.to_u64() >= m.types.len() { return .None }
+        match m.types[elem.to_u64()] {
+            BirTypeNode.Array { elem: inner, len } => {
+                count = checked_mul(count, len.to_u64()) ?? return .None
+                elem = inner
+            }
+            BirTypeNode.Struct { def } => {
+                let row = memo_struct_row(memo, def) ?? return .None
+                let s = m.structs[row.to_u64()]
+                if !s.linear && !s.interior_mut && is_transparent_u64_row(m, s) { return .Some(count) }
+                return .None
+            }
+            _ => return .None
+        }
+    }
+    .None
+}
+
+/// Return both the field layout and the natural alignment of its LLVM carrier.
+/// A zero-sized enum, for example, is spelled {} even when explicitly aligned.
+priv fn member_layout(m: BirModule, mut memo: AbiMemo, repr: BirRepr, ty: u32) -> Option<(TypeLayout, u64)> {
+    let native = type_layout(m, mut memo, ty) ?? return .None
+    if compact_c_words(m, memo, repr, ty) is .Some(count) {
+        return .Some((TypeLayout { size: count * 4, align: 4 }, 4u64))
+    }
+    .Some((native, llvm_carrier_align(m, mut memo, ty, native.align, 0)))
+}
+
+/// Only default structs reorder fields. Other aggregates use declaration order.
+priv fn plan_layout_ordered(m: BirModule, mut memo: AbiMemo, tys: Vec<u32>, aligns: Vec<u32>, field_ranges: Vec<Option<WrappingRange>>, min_align: u64, repr: BirRepr) -> Option<LayoutPlan> {
     let n = tys.len()
-    if reorder && n >= 2u64 {
+    if repr is BirRepr.Default && n >= 2u64 {
         let layouts: Vec<TypeLayout> = Vec.with_capacity(n)
         let wants: Vec<u64> = Vec.with_capacity(n)
         let llvm_aligns: Vec<u64> = Vec.with_capacity(n)
@@ -807,12 +870,7 @@ priv fn plan_layout_ordered(m: BirModule, mut memo: AbiMemo, tys: Vec<u32>, alig
     let offsets: Vec<u64> = Vec.with_capacity(tys.len())
     let acc = LayoutAcc { pads: Vec.with_capacity(n) }
     let ok = for i in 0..tys.len() {
-        let f = type_layout(m, mut memo, tys[i]) ?? break false
-        // The alignment LLVM gives the member carrier, not Blood's own: an uninhabited enum is
-        // spelled `{}` (size 0, natural alignment 1) and an array of one follows it, so its written
-        // `@align(N)` moves the field with an explicit pad and raises the whole with the aligner,
-        // exactly as the plan places it.
-        let llvm_align: u64 = llvm_carrier_align(m, mut memo, tys[i], f.align, 0)
+        let (f, llvm_align) = member_layout(m, mut memo, repr, tys[i]) ?? break false
         let want: u64 = if i < aligns.len() && aligns[i].to_u64() > f.align { aligns[i].to_u64() } else { f.align }
         let at = layout_acc_place(mut acc, f.size, llvm_align, want, i) ?? break false
         offsets.push(at)
@@ -849,14 +907,17 @@ priv fn ensure_struct_plan(m: BirModule, mut memo: AbiMemo, def: u32) -> Option<
     let at = memo_struct_row(memo, def) ?? return .None
     let s = m.structs[at.to_u64()]
     let is_union = s.repr is BirRepr.Union
-    let plan = if is_union {
+    let plan = if is_std_box_struct(s.fields, s.field_ranges, m.types) {
+        let p: u64 = ptr_bytes(memo.ptr)
+        Option.Some(LayoutPlan { total: TypeLayout { size: p, align: p }, offsets: [0u64], pads: [0u64], holes: 0u64, first_hole: 0u64, hole_before: 1u64, aligner: false })
+    } else if is_union {
         let min_align = s.align.to_u64()
         for f in s.fields {
             if f.align.to_u64() > min_align { min_align = f.align.to_u64() }
         }
         union_plan(m, mut memo, [f.ty for f in s.fields], min_align)
     } else {
-        plan_layout_ordered(m, mut memo, [f.ty for f in s.fields], [f.align for f in s.fields], s.field_ranges, s.align.to_u64(), s.repr is BirRepr.Default)
+        plan_layout_ordered(m, mut memo, [f.ty for f in s.fields], [f.align for f in s.fields], s.field_ranges, s.align.to_u64(), s.repr)
     } ?? return .None
     .Some(memo.struct_plans.put(def, cached_plan(move plan, is_union)))
 }
@@ -904,8 +965,7 @@ pub fn union_plan(m: BirModule, mut memo: AbiMemo, tys: Vec<u32>, min_align: u64
     let align: u64 = 1
     let natural: u64 = 1
     for t in tys {
-        let f = type_layout(m, mut memo, t) ?? return .None
-        let llvm_align: u64 = llvm_carrier_align(m, mut memo, t, f.align, 0)
+        let (f, llvm_align) = member_layout(m, mut memo, BirRepr.Union, t) ?? return .None
         if llvm_align > natural { natural = llvm_align }
         if f.align > align { align = f.align }
         if f.size > widest { widest = f.size }
@@ -914,7 +974,7 @@ pub fn union_plan(m: BirModule, mut memo: AbiMemo, tys: Vec<u32>, min_align: u64
     let size = align_up(widest, align) ?? return .None
     if !layout_fits_ptr(size, align, memo.ptr) { return .None }
     let holes: u64 = if size > widest { size - widest } else { 0 }
-    .Some(LayoutPlan { total: TypeLayout { size, align }, offsets: Vec.filled(tys.len(), 0u64), pads: Vec.filled(tys.len(), 0u64), holes, first_hole: widest, hole_before: tys.len(), aligner: align > natural, order: Vec.new() })
+    .Some(LayoutPlan { total: TypeLayout { size, align }, offsets: Vec.filled(tys.len(), 0), pads: Vec.filled(tys.len(), 0), holes, first_hole: widest, hole_before: tys.len(), aligner: align > natural, order: Vec.new(), tail_holes: holes })
 }
 
 /// Whether struct `def` is a C `union`, whose fields all sit at byte 0 of one LLVM member.
@@ -1088,6 +1148,252 @@ priv fn union_fields_plain(
     Option<u32>.Some(height)
 }
 
+/// Whether a reported `NopadHole` spans the entire struct or only a leading concrete field prefix.
+@derive(std.Eq, Copy)
+pub enum NopadScope { Exact, LeadingPrefix }
+
+/// The first implicit padding hole found in a `@repr(C, nopad)` struct layout.
+@derive(std.Eq)
+pub struct NopadHole {
+    pub holes: u64
+    pub first_hole: u64
+    pub hole_before: u64
+    pub before_field: Option<str>
+}
+
+/// First implicit padding hole of `@repr(C, nopad)` struct `def` under `memo.ptr`, or `.None`.
+/// Under `.LeadingPrefix`, excludes trailing padding after the last field so a truncated generic
+/// prefix counts only unconditional padding before its last field.
+pub fn nopad_hole(m: BirModule, mut memo: AbiMemo, def: u32, scope: NopadScope) -> Option<NopadHole> {
+    let at = memo_struct_row(memo, def) ?? return .None
+    let s: BirStructDef = m.structs[at.to_u64()]
+    if !(s.repr is .C { nopad: true }) { return .None }
+    let plan = struct_plan(m, mut memo, def) ?? return .None
+    let holes: u64 = match scope {
+        .Exact => plan.holes
+        .LeadingPrefix => if plan.holes > plan.tail_holes { plan.holes - plan.tail_holes } else { 0 }
+    }
+    if holes == 0 { return .None }
+    let before_field: Option<str> = if plan.hole_before < s.fields.len() {
+        .Some(s.fields[plan.hole_before].name.clone())
+    } else {
+        .None
+    }
+    .Some(NopadHole { holes, first_hole: plan.first_hole, hole_before: plan.hole_before, before_field })
+}
+
+/// Formats a `@repr(C, nopad)` padding diagnostic; `subject` is `.None` for unnamed BIR structs.
+pub fn nopad_hole_message(hole: NopadHole, subject: Option<str>, scope: NopadScope) -> str {
+    let place = match hole.before_field {
+        .Some(name) => "before field `$name`"
+        .None => "at the tail"
+    }
+    let head = match subject {
+        .Some(name) => " $name"
+        .None => ""
+    }
+    let qual = match scope {
+        .Exact => ""
+        .LeadingPrefix => "at least "
+    }
+    "@repr(C, nopad) struct${head} has ${qual}${hole.holes} padding bytes, the first at offset ${hole.first_hole} ${place}: write them as explicit fields"
+}
+
+/// Whether `layout_fault` can reject a struct with `repr`.
+priv fn repr_has_layout_check(repr: BirRepr) -> bool {
+    match repr {
+        .Union | .Transparent | .TargetInt => true
+        .C { nopad } => nopad
+        .Default | .Tag => false
+    }
+}
+
+/// Which struct `@repr` kinds `check_reachable_struct_layouts` validates.
+@derive(std.Eq, Copy)
+pub enum LayoutCheckMode { AllChecked, NopadOnly }
+
+priv fn repr_matches_layout_check(repr: BirRepr, mode: LayoutCheckMode) -> bool {
+    match mode {
+        .AllChecked => repr_has_layout_check(repr)
+        .NopadOnly => repr is .C { nopad: true }
+    }
+}
+
+/// Whether any struct in `m.structs` requires layout validation under `mode`.
+priv fn module_has_checked_repr(m: BirModule, mode: LayoutCheckMode) -> bool {
+    for s in m.structs {
+        if repr_matches_layout_check(s.repr, mode) { return true }
+    }
+    false
+}
+
+/// Inserts `id` into `seen` (backed by lazy [[SpillU32Set]]) and returns `true` when it was absent.
+@inline priv fn insert_seen_u32(mut seen: Vec<u32>, mut spill: SpillU32Set, id: u32) -> bool {
+    if spill_u32_has(seen, mut spill, id) { return false }
+    spill_u32_push(mut seen, mut spill, id)
+    true
+}
+
+/// The structs and enums a set of types reaches, deduplicated with sparse [[SpillU32Set]] overlays
+/// so small walks skip full-module dense visited buffers. `by_value` stops at every handle (a
+/// buffer, slice, view, cell or function value is a pointer or a literal pair): what one type's
+/// own spelling needs.
+priv struct FastTypeSet {
+    priv seen_tys: Vec<u32> = []
+    priv seen_tys_spill: SpillU32Set = SpillU32Set {}
+    priv seen_s: Vec<u32> = []
+    priv seen_s_spill: SpillU32Set = SpillU32Set {}
+    priv seen_e: Vec<u32> = []
+    priv seen_e_spill: SpillU32Set = SpillU32Set {}
+    priv structs: Vec<(u32, u32)> = []
+    priv enums: Vec<u32> = []
+    priv by_value: bool = false
+}
+
+priv fn fast_visit_type(m: BirModule, memo: AbiMemo, mut ts: FastTypeSet, ty: u32) {
+    let ti = ty.to_u64()
+    if ti >= m.types.len() { return }
+    match m.types[ti] {
+        .Struct { def } => if insert_seen_u32(mut ts.seen_tys, mut ts.seen_tys_spill, ty) { fast_visit_struct(m, memo, mut ts, def) }
+        .Enum { def } => if insert_seen_u32(mut ts.seen_tys, mut ts.seen_tys_spill, ty) { fast_visit_enum(m, memo, mut ts, def) }
+        .Array { elem, .. } => if insert_seen_u32(mut ts.seen_tys, mut ts.seen_tys_spill, ty) { self(m, memo, mut ts, elem) }
+        .Tuple { items } => if insert_seen_u32(mut ts.seen_tys, mut ts.seen_tys_spill, ty) { for it in items { self(m, memo, mut ts, it) } }
+        .Buf { elem } | .Slice { elem } | .View { elem } | .Mut { elem } | .RuntimeCell { elem, .. } =>
+            if !ts.by_value && insert_seen_u32(mut ts.seen_tys, mut ts.seen_tys_spill, ty) { self(m, memo, mut ts, elem) }
+        .Fn { params, ret } | .Closure { params, ret } =>
+            if !ts.by_value && insert_seen_u32(mut ts.seen_tys, mut ts.seen_tys_spill, ty) { for p in params { self(m, memo, mut ts, p.ty) }; self(m, memo, mut ts, ret) }
+        .Unit | .Bool | .Scalar | .Str | .Simd => ()
+    }
+}
+
+priv fn fast_visit_struct(m: BirModule, memo: AbiMemo, mut ts: FastTypeSet, def: u32) {
+    let .Some(at) = memo_struct_row(memo, def) else { return }
+    if !insert_seen_u32(mut ts.seen_s, mut ts.seen_s_spill, at) { return }
+    ts.structs.push((def, at))
+    for f in m.structs[at.to_u64()].fields { fast_visit_type(m, memo, mut ts, f.ty) }
+}
+
+priv fn fast_visit_enum(m: BirModule, memo: AbiMemo, mut ts: FastTypeSet, def: u32) {
+    let .Some(at) = memo_enum_row(memo, def) else { return }
+    if !insert_seen_u32(mut ts.seen_e, mut ts.seen_e_spill, at) { return }
+    ts.enums.push(def)
+    for v in m.enums[at.to_u64()].variants { for f in v.fields { fast_visit_type(m, memo, mut ts, f.ty) } }
+}
+
+/// The structs and enums `tys` hold by value ([[FastTypeSet]]).
+priv fn collect_value_types(m: BirModule, memo: AbiMemo, tys: Vec<u32>) -> FastTypeSet {
+    let ts = FastTypeSet { by_value: true }
+    for ty in tys { fast_visit_type(m, memo, mut ts, ty) }
+    ts
+}
+
+priv fn collect_fast_types(m: BirModule, memo: AbiMemo, root_tys: Vec<u32>, extra_structs: Vec<u32>, extra_enums: Vec<u32>) -> FastTypeSet {
+    let ts = FastTypeSet {}
+    for ty in root_tys { fast_visit_type(m, memo, mut ts, ty) }
+    for def in extra_structs { fast_visit_struct(m, memo, mut ts, def) }
+    for def in extra_enums { fast_visit_enum(m, memo, mut ts, def) }
+    ts
+}
+
+priv fn memo_has_checked_repr(m: BirModule, mut abi: AbiMemo, mode: LayoutCheckMode) -> bool {
+    match mode {
+        .AllChecked => match abi.checked_struct_repr {
+            .No => false
+            .Yes => true
+            .Unseen => {
+                let found = module_has_checked_repr(m, .AllChecked)
+                abi.checked_struct_repr = memo_cell(found)
+                if !found { abi.nopad_struct_repr = .No }
+                found
+            }
+        }
+        .NopadOnly => match abi.nopad_struct_repr {
+            .No => false
+            .Yes => true
+            .Unseen => {
+                if abi.checked_struct_repr is .No {
+                    abi.nopad_struct_repr = .No
+                    return false
+                }
+                let any_checked = abi.checked_struct_repr is .Yes
+                let has_nopad = for s in m.structs {
+                    if s.repr is .C { nopad: true } {
+                        any_checked = true
+                        break true
+                    }
+                    if !any_checked && repr_has_layout_check(s.repr) { any_checked = true }
+                } else { false }
+                abi.checked_struct_repr = memo_cell(any_checked)
+                abi.nopad_struct_repr = memo_cell(has_nopad)
+                has_nopad
+            }
+        }
+    }
+}
+
+/// Validates written layouts (`layout_fault`) for every struct matching `mode` reachable from
+/// `root_tys` and `extra_enums` in DFS order, independent of demand-driven typedef emission
+/// (including `@repr(C, union)` fields, head-only enum variants, handle pointees, and dead
+/// registers). Caches whether `m.structs` contains any matching `@repr` on `abi`.
+pub fn check_reachable_struct_layouts(m: BirModule, mut abi: AbiMemo, root_tys: Vec<u32>, extra_enums: Vec<u32>, mode: LayoutCheckMode) fails { BodyGap } {
+    if m.structs.len() == 0 || (root_tys.len() == 0 && extra_enums.len() == 0) { return }
+    if !memo_has_checked_repr(m, mut abi, mode) { return }
+    let ts = collect_fast_types(m, abi, root_tys, [], extra_enums)
+    for pair in ts.structs {
+        let (def, at): (u32, u32) = pair
+        if repr_matches_layout_check(m.structs[at.to_u64()].repr, mode) {
+            if layout_fault(m, mut abi, def) is .Some(value) { fail BodyGap { reason: value } }
+        }
+    }
+}
+
+/// Appends `f`'s return, parameter, slot, and register BIR type indices to `tys`.
+pub fn push_fn_types(f: BirFunction, mut tys: Vec<u32>) {
+    tys.push(f.return_type)
+    for p in f.params { tys.push(p.ty) }
+    for s in f.slots { tys.push(s.ty) }
+    for r in f.reg_types { tys.push(r) }
+}
+
+/// Appends every variant field BIR type index of `f.fails`, when present, to `tys`.
+priv fn push_fn_fail_types(f: BirFunction, mut tys: Vec<u32>) {
+    if f.fails is .Some(fen) {
+        for v in fen.variants {
+            for fld in v.fields { tys.push(fld.ty) }
+        }
+    }
+}
+
+/// Appends every BIR type index directly referenced by `f`'s signature, slots, registers, failure
+/// variants, and instruction/place operands (excluding unreferenced `m.types` rows such as phantom
+/// generic arguments).
+priv fn collect_fn_root_types_into(f: BirFunction, mut scratch: Vec<OpOperand>, mut out: Vec<u32>) {
+    push_fn_types(f, mut out)
+    push_fn_fail_types(f, mut out)
+    for blk in f.blocks {
+        for inst in blk.insts {
+            bir_op_operands(inst.op, mut scratch)
+            for op in scratch {
+                if op is .Type { id } { out.push(id) }
+            }
+        }
+    }
+}
+
+/// Validates `layout_fault` across every struct matching `mode` reachable from `m.functions` or
+/// `m.consts` under `ptr`. Returns without allocating when no struct in `m` matches `mode`.
+pub fn check_module_layouts(m: BirModule, ptr: PtrWidth, mode: LayoutCheckMode) fails { BodyGap } {
+    if !module_has_checked_repr(m, mode) { return }
+    let roots: Vec<u32> = []
+    let scratch: Vec<OpOperand> = []
+    for entry in m.functions { collect_fn_root_types_into(entry.function, mut scratch, mut roots) }
+    for c in m.consts { roots.push(c.ty) }
+    let memo = abi_memo_at(m, ptr)
+    memo.checked_struct_repr = .Yes
+    if mode is .NopadOnly { memo.nopad_struct_repr = .Yes }
+    check_reachable_struct_layouts(m, mut memo, roots, [], mode)?
+}
+
 /// Why struct `def`'s written layout cannot hold, or `Option.None`: a `@repr(C, nopad)` struct
 /// with a padding byte, a `@repr(transparent)` one whose other fields take room, or a
 /// `@repr(C, union)` one with a field that owns or lends memory.
@@ -1114,11 +1420,13 @@ pub fn layout_fault(m: BirModule, mut memo: AbiMemo, def: u32) -> Option<str> {
             return .Some("@repr(C, union) field `${s.fields[i].name}` owns or lends memory: a union's fields share bytes, so each must be plain data (numbers, bool, Ptr<T>, handles, and arrays and records of them)")
         }
     }
-    let plan = struct_plan(m, mut memo, def) ?? return .None
-    if s.repr is BirRepr.C { nopad } && nopad && plan.holes > 0 {
-        let place = if plan.hole_before < s.fields.len() { "before field `${s.fields[plan.hole_before].name}`" } else { "at the tail" }
-        return .Some("@repr(C, nopad) struct has ${plan.holes} padding bytes, the first at offset ${plan.first_hole} ${place}: write them as explicit fields")
+    if s.repr is .C { nopad: true } {
+        return match nopad_hole(m, mut memo, def, .Exact) {
+            .Some(hole) => .Some(nopad_hole_message(hole, .None, .Exact))
+            .None => .None
+        }
     }
+    let plan = struct_plan(m, mut memo, def) ?? return .None
     if s.repr is BirRepr.Transparent || s.repr is BirRepr.TargetInt {
         let inner = SizeAlign { size: 0, align: 1 }
         let sized: bool = false
@@ -1800,6 +2108,10 @@ priv fn wrapper_niche_walk(m: BirModule, mut memo: AbiMemo, def: u32, mut seen: 
     let at = memo_struct_row(memo, def) ?? return Option<Niche>.None
     let s = m.structs[at.to_u64()]
     if s.interior_mut || !(s.repr is BirRepr.Default) || s.align != 0 || s.fields.len() != 1 || s.fields[0].align != 0 { return Option<Niche>.None }
+    if is_std_box_struct(s.fields, s.field_ranges, m.types) {
+        if memo.ptr != PtrWidth.B64 { return Option<Niche>.None }
+        return Option<Niche>.Some(Niche { scalar: BirScalar.U64, first: 0u64, count: 16u64, offset: 0u64 })
+    }
     // A nested record keeps walking under the same `seen` guard (only touched when recursing, so
     // rejected structs and leaf wrappers never allocate `seen`); every other field asks `type_niche`
     // with the record's own range for it, as a variant's field does.

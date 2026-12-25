@@ -67,6 +67,24 @@ priv fn dfp_status(std_files: Vec<(str, str)>, src: str, entry: str) -> str {
     }
 }
 
+/// Build `PkgMeta` for a fixture package visited in dependency order, declaring every earlier
+/// non-`std` package in sorted `deps` (leaving `std` itself with empty `deps`).
+priv fn ordered_fixture_pkg(pkg_name: str, mut prior_deps: Vec<str>) -> blood.PkgMeta {
+    let is_std = pkg_name == "std"
+    let trust: blood.PackageTrust = if is_std { .Std } else { .User }
+    let deps: Vec<str> = if is_std { [] } else { prior_deps.clone() }
+    if !is_std {
+        prior_deps.push(pkg_name.clone())
+        prior_deps.sort()
+    }
+    blood.PkgMeta {
+        id: blood.PackageId.of_root(pkg_name),
+        trust, allow_ffi: false, is_root: true, is_external: false,
+        caps: 0, test_caps: 0, root: pkg_name.clone(), entry: "",
+        name: pkg_name.clone(), deps,
+    }
+}
+
 priv fn dfp_multi_status(files: Vec<(str, str, str)>, entry_name: str) -> str fails { blood.eval.Gap } {
     provide { std.sim.SimDisk } {
         provide { std.sys.SimFs, std.sys.Process.Test } {
@@ -79,14 +97,11 @@ priv fn dfp_multi_status(files: Vec<(str, str, str)>, entry_name: str) -> str fa
             let pkgs: Vec<blood.PkgMeta> = []
             let names = Map.new<blood.PackageId, str>()
             let seen_pkgs: Set<str> = Set.new()
+            let prior_deps: Vec<str> = []
             let ops: Vec<blood.ingest.DeltaOp> = []
             for (pkg_name, path, text) in files {
                 if seen_pkgs.insert(pkg_name.clone()) {
-                    let meta = blood.PkgMeta {
-                        id: blood.PackageId.of_root(pkg_name),
-                        trust: .User, allow_ffi: false, is_root: true, is_external: false,
-                        caps: 0u32, test_caps: 0u32, root: pkg_name.clone(), entry: "",
-                    }
+                    let meta = ordered_fixture_pkg(pkg_name, mut prior_deps)
                     names.insert(meta.id, pkg_name.clone())
                     pkgs.push(meta)
                 }
@@ -164,6 +179,22 @@ fn count_items(items: Vec<i64> = []) -> u64 {
     assert dfp_status(std_files, "$decls\nfn entry() -> i64 { with_cfg(4i64, c: 3i64) }\n", "app.entry") == "ok 423"
     assert dfp_status(std_files, "$decls\nfn entry() -> u64 { count_items() }\n", "app.entry") == "ok 0"
     assert dfp_status(std_files, "$decls\nfn entry() -> u64 { count_items([1i64, 2i64, 3i64]) }\n", "app.entry") == "ok 3"
+}
+
+test "default params: layer steps use the callee's defaults at provide" {
+    let src = """
+namespace app;
+service Limit { fn get() -> u64 }
+fn cap(n: u64, most: u64 = 10) -> u64 { if n < most { n } else { most } }
+layer Capped(n: u64): Limit {
+    let kept: u64 = cap(n)
+    let fixed: u64 = cap(7)
+    defer cap(kept)
+    fn get() -> u64 { kept + fixed }
+}
+fn entry() -> u64 { provide { Capped(20) } { Limit.get() } }
+"""
+    assert dfp_status([("vec.blood", DFP_STD_CORE), ("rt.blood", DFP_STD_RT)], src, "app.entry") == "ok 17"
 }
 
 test "default params: companion methods T.foo and generic fn substitute type arguments" {

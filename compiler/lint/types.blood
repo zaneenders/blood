@@ -29,6 +29,8 @@ pub enum RuleId {
     ReversePopDrain, WhilePushGrow, MapDoubleProbe,
     ManualForElse, IndexedForMut, UnusedFails,
     UiPairedOpenEnd, UiHoistedStyle, UiEmptyButtonBox, DeriveOutputConcat,
+    BareInterpAccess,
+    DivergingBinaryOperand,
 }
 
 /// Fixed 128-bit bitmask of `RuleId` values indexed by `RuleId.wire_ordinal()` (`0..RULE_MASK_CAP`).
@@ -89,7 +91,7 @@ priv enum RuleScope { Intrinsic, WholeBranch }
 priv struct RuleMeta { rule: RuleId, tier: LintTier, severity: Severity, scope: RuleScope = RuleScope.Intrinsic }
 
 /// In `RuleId` order: `rule_meta` indexes it by `wire_ordinal()`, and a test holds the parity.
-priv const RULE_META: [RuleMeta; 60] = [
+priv const RULE_META: [RuleMeta; 62] = [
     RuleMeta { rule: RuleId.BoolParamFlag, tier: LintTier.Style, severity: Severity.Advice },
     RuleMeta { rule: RuleId.UnusedLocal, tier: LintTier.Correctness, severity: Severity.Warning },
     RuleMeta { rule: RuleId.ShadowedParam, tier: LintTier.Style, severity: Severity.Advice },
@@ -108,9 +110,8 @@ priv const RULE_META: [RuleMeta; 60] = [
     RuleMeta { rule: RuleId.DuplicateMatchArm, tier: LintTier.Correctness, severity: Severity.Warning },
     RuleMeta { rule: RuleId.FeatureOther, tier: LintTier.Style, severity: Severity.Warning },
     RuleMeta { rule: RuleId.AmbientLibc, tier: LintTier.Style, severity: Severity.Warning },
-    // An unmarked declaration of plain bits. `UnmarkedCopy`'s edit is a declaration's head,
-    // which no pattern reaches: `compiler/rewrite/derive_copy.blood` makes the
-    // `@derive(Copy)` edit.
+    // An unmarked declaration of plain bits. Adding `@derive(Copy)` changes a type's ownership
+    // contract, so `UnmarkedCopy` stays advice-only and is not applied by `blood lint --fix`.
     RuleMeta { rule: RuleId.UnmarkedCopy, tier: LintTier.Style, severity: Severity.Advice },
     RuleMeta { rule: RuleId.DeadProvideArena, tier: LintTier.Style, severity: Severity.Advice },
     RuleMeta { rule: RuleId.UnsafeTextPushByte, tier: LintTier.Correctness, severity: Severity.Warning },
@@ -167,6 +168,8 @@ priv const RULE_META: [RuleMeta; 60] = [
     RuleMeta { rule: RuleId.UiHoistedStyle, tier: LintTier.Style, severity: Severity.Advice },
     RuleMeta { rule: RuleId.UiEmptyButtonBox, tier: LintTier.Style, severity: Severity.Advice },
     RuleMeta { rule: RuleId.DeriveOutputConcat, tier: LintTier.Style, severity: Severity.Warning },
+    RuleMeta { rule: .BareInterpAccess, tier: .Correctness, severity: .Warning },
+    RuleMeta { rule: .DivergingBinaryOperand, tier: .Correctness, severity: .Warning },
 ]
 
 @inline
@@ -227,7 +230,8 @@ pub enum FixAvailability {
     None,
     /// An expression rewrite (`LintFinding.fix`) is defined and applied by `blood lint --fix`.
     ExprRewrite,
-    /// A declaration-head edit (`unmarked_copy`, adding `@derive(Copy)`), applied by `blood lint --fix`.
+    /// A declaration-head edit (`unmarked_copy`, adding `@derive(Copy)`), not applied by
+    /// `blood lint --fix` because opting into `Copy` changes a type's ownership contract.
     DeclEdit,
 }
 
@@ -247,12 +251,14 @@ pub fn LintFinding.fix(f: LintFinding) -> Option<LintFix> {
     if LintFinding.fix_availability(f) is .ExprRewrite { rule_fix(f.rule) } else { .None }
 }
 
-/// Whether `blood lint --fix` applies `f`: `unmarked_copy` declaration edits (`@derive(Copy)`)
-/// and ungated expression rewrites (`FixAvailability.ExprRewrite`). Read-borrow `needless_clone`
-/// advice remains gated to `FixAvailability.None` until expression rewrites verify past BIR ownership.
+/// Whether `blood lint --fix` applies `f`: only ungated expression rewrites
+/// (`FixAvailability.ExprRewrite`). `unmarked_copy` (`FixAvailability.DeclEdit`) is excluded
+/// because adding `@derive(Copy)` is an ownership-contract choice, not a safe automatic edit;
+/// read-borrow `needless_clone` advice remains gated to `FixAvailability.None` until expression
+/// rewrites verify past BIR ownership.
 @inline
 pub fn LintFinding.fixable(f: LintFinding) -> bool {
-    LintFinding.fix_availability(f) is .DeclEdit | .ExprRewrite
+    LintFinding.fix_availability(f) is .ExprRewrite
 }
 
 /// Project one lint finding onto the shared `ws.Diagnostic` model with an optional resolved `FileSpan`.
@@ -338,6 +344,11 @@ pub struct LintSubject {
     open: Vec<blood.Open> = []
     /// Optional source text for source-level surface lints.
     source: str = ""
+    /// Optional per-expression source spans aligned with `source` after `source_prefix`
+    /// (same convention as `blood.ingest.SourceMap.expr_spans`).
+    pub expr_spans: Vec<blood.ingest.ExprSpan> = []
+    /// Byte offset in `source` where `expr_spans`'s `rel_lo` starts (`SourceMap.prefix_bytes`); readers validate bounds and UTF-8 boundary.
+    pub source_prefix: u32 = 0
     /// Direct same-file callees whose facts affect a caller-side rule (`@overflow(wrap)` perf
     /// rules and local assertion helpers for `AssertlessTest`/`ConditionalAssert`). Empty leaves
     /// cross-function rules silent; `slot` indexes the checked slot table when `checked` is `Some`,

@@ -855,6 +855,167 @@ test "typed writer: size_of and align_of fold target-invariant types and defer p
     assert ans32 is blood.eval.Val.Bits { bits: b32 } && b32 == want32
 }
 
+test "typed writer: size_of and align_of defer padded @repr(C, nopad) structs while folding tight ones" {
+    let t = writer_fixture()
+    // 0: u64, 5: u8, 6: view u8, 7: Tight { u64, u64 }, 8: Bad { u8, u64 }, 9: Pad32 { u64, view u8, u64 }
+    t.env.module.types.push(.Scalar { scalar: .U8 })
+    t.env.module.types.push(.View { elem: 5 })
+    t.env.module.refs.push(.Layout { id: compiler.LayoutHash { a: 0x6100, b: 1, c: 2, d: 3 } })
+    t.env.module.refs.push(.Layout { id: compiler.LayoutHash { a: 0x6101, b: 1, c: 2, d: 3 } })
+    t.env.module.refs.push(.Layout { id: compiler.LayoutHash { a: 0x6102, b: 1, c: 2, d: 3 } })
+    t.env.module.types.push(.Struct { def: 0 })
+    t.env.module.types.push(.Struct { def: 1 })
+    t.env.module.types.push(.Struct { def: 2 })
+    t.env.module.structs.push(compiler.BirStructDef {
+        def: 0,
+        fields: [compiler.BirField { name: "a", ty: 0, align: 0 }, compiler.BirField { name: "b", ty: 0, align: 0 }],
+        field_ranges: [.None, .None],
+        repr: .C { nopad: true },
+        align: 0,
+    })
+    t.env.module.structs.push(compiler.BirStructDef {
+        def: 1,
+        fields: [compiler.BirField { name: "a", ty: 5, align: 0 }, compiler.BirField { name: "b", ty: 0, align: 0 }],
+        field_ranges: [.None, .None],
+        repr: .C { nopad: true },
+        align: 0,
+    })
+    // Size 24 and align 8 on both 64-bit and 32-bit, but 4 padding bytes before `b` on 32-bit only.
+    t.env.module.structs.push(compiler.BirStructDef {
+        def: 2,
+        fields: [
+            compiler.BirField { name: "a", ty: 0, align: 0 },
+            compiler.BirField { name: "p", ty: 6, align: 0 },
+            compiler.BirField { name: "b", ty: 0, align: 0 },
+        ],
+        field_ranges: [.None, .None, .None],
+        repr: .C { nopad: true },
+        align: 0,
+    })
+    t.env.module.struct_order = [0, 1, 2]
+    t.env.types = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+
+    let queries: Vec<(u64, blood.intrinsics.IntrinsicId)> = [
+        (7, .SizeOf), (7, .AlignOf),
+        (8, .SizeOf), (8, .AlignOf),
+        (9, .SizeOf),
+    ]
+    let ops: Vec<OpId> = []
+    let changes: Vec<Vec<compiler.SlotChange>> = []
+    let last = writer_temp(mut t, 0, .Plain)
+    for k in 0..queries.len() {
+        let (ty_idx, row) = queries[k]
+        let r = if k == 0 { last } else { writer_temp(mut t, 0, .Plain) }
+        ops.push(writer_op(mut t, .Intrinsic { dst: r, row, args: [], type_args: [blood.Ordinal.of(ty_idx)] }))
+        changes.push([])
+        if k > 0 {
+            let sum = writer_temp(mut t, 0, .Plain)
+            ops.push(writer_op(mut t, .Pure { dst: sum, scalar: .Binary { op: .Add }, args: [.Temp { temp: last }, .Temp { temp: r }], traps: false }))
+            changes.push([])
+            last = sum
+        }
+    }
+    writer_block(mut t, ops, .Return { value: last }, [])
+    writer_rows(mut t, changes, [])
+    let f = writer_prepared(t)?
+    let insts = f.blocks[0].insts
+    assert insts[0].op is .Const { value: .Scalar { bits: 16, .. }, .. }
+    assert insts[1].op is .Const { value: .Scalar { bits: 8, .. }, .. }
+    assert insts[3].op is .TypeSize { ty: 8, query: .Size, .. }
+    assert insts[5].op is .TypeSize { ty: 8, query: .Align, .. }
+    assert insts[7].op is .TypeSize { ty: 9, query: .Size, .. }
+}
+
+test "typed writer: 0-type-arg rt_tls_addr skips layout-faulting structs and falls back when all fault" {
+    let t = writer_fixture()
+    // 0: u64, 5: u8, 6: view u8, 7: [u64; 65] (520B)
+    // 8: Oversized { [u64; 65] }, 9: Bad { u8, u64 }, 10: Pad32 { u64, view u8, u64 }, 11: BadTrans { u64, u64 }
+    t.env.module.types.push(.Scalar { scalar: .U8 })
+    t.env.module.types.push(.View { elem: 5 })
+    t.env.module.types.push(.Array { elem: 0, len: 65 })
+    for k in 0..4u64 {
+        t.env.module.refs.push(.Layout { id: compiler.LayoutHash { a: 0x6200 + k, b: 1, c: 2, d: 3 } })
+        t.env.module.types.push(.Struct { def: k.to_u32() })
+    }
+    t.env.module.structs.push(compiler.BirStructDef {
+        def: 0,
+        fields: [compiler.BirField { name: "a", ty: 7, align: 0 }],
+        field_ranges: [.None],
+        repr: .Default,
+        align: 0,
+    })
+    t.env.module.structs.push(compiler.BirStructDef {
+        def: 1,
+        fields: [compiler.BirField { name: "a", ty: 5, align: 0 }, compiler.BirField { name: "b", ty: 0, align: 0 }],
+        field_ranges: [.None, .None],
+        repr: .C { nopad: true },
+        align: 0,
+    })
+    // Tight on 64-bit (24B, align 8), padded by 4 bytes before `b` on 32-bit only.
+    t.env.module.structs.push(compiler.BirStructDef {
+        def: 2,
+        fields: [
+            compiler.BirField { name: "a", ty: 0, align: 0 },
+            compiler.BirField { name: "p", ty: 6, align: 0 },
+            compiler.BirField { name: "b", ty: 0, align: 0 },
+        ],
+        field_ranges: [.None, .None, .None],
+        repr: .C { nopad: true },
+        align: 0,
+    })
+    // Invalid `@repr(transparent)` struct: caught under `.AllChecked`, not `.NopadOnly`.
+    t.env.module.structs.push(compiler.BirStructDef {
+        def: 3,
+        fields: [compiler.BirField { name: "a", ty: 0, align: 0 }, compiler.BirField { name: "b", ty: 0, align: 0 }],
+        field_ranges: [.None, .None],
+        repr: .Transparent,
+        align: 0,
+    })
+    t.env.module.struct_order = [0, 1, 2, 3]
+    t.env.types = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+
+    // Confirm each faulting candidate fits the 512B/16B TLS slot and faults as intended.
+    let m64 = compiler.abi_memo_at(t.env.module, .B64)
+    let m32 = compiler.abi_memo_at(t.env.module, .B32)
+    let faulting: Vec<u32> = [9, 10, 11]
+    for ty in faulting {
+        let .Some(l) = compiler.type_layout(t.env.module, mut m64, ty) else { assert false; return }
+        assert l.size <= 512 && l.align <= 16
+    }
+    assert compiler.layout_fault(t.env.module, mut m64, 1) is .Some
+    assert compiler.layout_fault(t.env.module, mut m64, 2) is .None
+    assert compiler.layout_fault(t.env.module, mut m32, 2) is .Some
+    assert compiler.layout_fault(t.env.module, mut m64, 3) is .Some
+
+    let dst = writer_temp(mut t, 0, .Plain)
+    let op = writer_op(mut t, .Intrinsic { dst, row: .RtTlsAddr, args: [], type_args: [] })
+    writer_block(mut t, [op], .Return { value: dst }, [])
+    writer_rows(mut t, [[]], [])
+
+    // When every fitting candidate faults, fall back to the first fitting struct (skipping Oversized).
+    let f_fallback = writer_prepared(t)?
+    assert f_fallback.blocks[0].insts[0].op is .RtCellAddr { ty: 9, cell: .Tls, .. }
+
+    // Append 12: Clean { u64 }; 0-type-arg rt_tls_addr skips all three faulting candidates and picks it.
+    t.env.module.refs.push(.Layout { id: compiler.LayoutHash { a: 0x6204, b: 1, c: 2, d: 3 } })
+    t.env.module.types.push(.Struct { def: 4 })
+    t.env.module.structs.push(compiler.BirStructDef {
+        def: 4,
+        fields: [compiler.BirField { name: "a", ty: 0, align: 0 }],
+        field_ranges: [.None],
+        repr: .Default,
+        align: 0,
+    })
+    t.env.module.struct_order.push(4)
+    t.env.types.push(12)
+    let f_clean = writer_prepared(t)?
+    assert f_clean.blocks[0].insts[0].op is .RtCellAddr { ty: 12, cell: .Tls, .. }
+
+    t.env.module.functions = [compiler.BirFunctionEntry { def: 0, function: f_clean }]
+    compiler.check_module_layouts(t.env.module, .B64, .AllChecked)?
+    compiler.check_module_layouts(t.env.module, .B32, .AllChecked)?
+}
+
 test "typed writer: lending a non-str temp as a slice is a gap, never a StrLen on its words" {
     let t = writer_fixture()
     let slice_in = writer_temp(mut t, 4, TempOwn.Plain)
@@ -2757,6 +2918,97 @@ priv fn id_tag_switch_fixture(nv: u64, repr: compiler.BirRepr, dst_sc: compiler.
     let tag_reg = t.plan.temps.flags.len().to_u32()
     t.env.set_block(blood.Ordinal.of(0), BlockEmit { switch_tag: Option.Some(SwitchTag { reg: tag_reg, ty: 7u32, enum_def: def, scalar: tag_sc, kill: t.plan.temps.blocks[0].term_kill }) })
     t
+}
+
+/// Run the real auxiliary-register lowering used by the ownership planner, then recompute the temp
+/// plan so these focused writer fixtures exercise enum equality and switch tags exactly as emission does.
+priv fn writer_lower_auxiliaries(move t: WriterFixture, switches: bool) -> WriterFixture fails { blood.Unsupported } {
+    let memo = compiler.abi_memo(t.env.module)
+    let layout = t.plan.temps.layout
+    lower_control_registers(mut t.env, t.graph, mut layout, mut memo)?
+    t.plan.temps = plan_temps(t.graph, layout)
+    if switches {
+        let _ = lower_switch_tags(t.graph, t.plan.temps, mut t.env)?
+    } else {
+        // The equality fixture has no slot changes; each auxiliary step needs its own empty row.
+        t.plan.slot_steps = r2_no_slot_steps(t.graph, t.plan.temps)
+    }
+    t
+}
+
+/// Two enum parameters, an equality or inequality operation, and a boolean return.
+priv fn writer_enum_eq(repr: compiler.BirRepr, ne: bool) -> WriterFixture {
+    let t = writer_fixture()
+    let def: u32 = 1
+    t.env.module.refs = [compiler.BirRef.Callee { sym: compiler.symbol_hash(compiler.public_symbol("tag.eq")) }, compiler.tlayout(450)]
+    t.env.module.enums.push(compiler.BirEnumDef {
+        def, variants: [writer_variant("A", []), writer_variant("B", [])], group: [], repr, copy: true,
+    })
+    t.env.module.enum_order.push(def)
+    // 5 = enum in the BIR module and in the writer's source-type map.
+    t.env.module.types.push(compiler.BirTypeNode.Enum { def })
+    t.env.types.push(5u32)
+    t.env.header.return_type = 2u32
+    let pa = writer_local(mut t, 5u32, true)
+    let pb = writer_local(mut t, 5u32, true)
+    let a = writer_temp(mut t, 5u64, TempOwn.Plain)
+    let b = writer_temp(mut t, 5u64, TempOwn.Plain)
+    let out = writer_temp(mut t, 2u64, TempOwn.Plain)
+    let oa = writer_read(mut t, a, pa, blood.Release.Copy)
+    let ob = writer_read(mut t, b, pb, blood.Release.Copy)
+    let op = writer_op(mut t, Op.Pure {
+        dst: out,
+        scalar: Scalar.Binary { op: if ne { std.meta.BinOp.Ne } else { std.meta.BinOp.Eq } },
+        args: [Arg.Temp { temp: a }, Arg.Temp { temp: b }],
+        traps: false,
+    })
+    writer_block(mut t, [oa, ob, op], Term.Return { value: out }, [compiler.SlotState.Init, compiler.SlotState.Init])
+    writer_rows(mut t, [[], [], []], [])
+    t
+}
+
+test "enum equality and switches use unsigned tag registers at every repr width" {
+    let reprs: Vec<compiler.BirRepr> = [compiler.BirRepr.Default]
+    for tag in [
+        compiler.BirScalar.I8, .I16, .I32, .I64,
+        .U8, .U16, .U32, .U64,
+    ] { reprs.push(compiler.BirRepr.Tag { tag }) }
+    for repr in reprs {
+        for ne in [false, true] {
+            let t = writer_lower_auxiliaries(writer_enum_eq(repr, ne), false)?
+            let f = writer_prepared(t)?
+            blood.prove.verify_bir_own(t.env.module, f)?
+            let expected = compiler.enum_tag_reg_scalar(t.env.module.enums[0])
+            assert !compiler.is_signed_int(expected)
+            assert compiler.bit_width(expected) == compiler.bit_width(compiler.enum_tag_scalar(t.env.module.enums[0]))
+            let extracts: u64 = 0
+            for inst in f.blocks[0].insts {
+                if inst.op is compiler.BirOp.ExtractEnumTag { dst, .. } {
+                    extracts += 1
+                    let ty = f.reg_types[dst.to_u64()]
+                    assert compiler.node_has_scalar(t.env.module.types[ty.to_u64()], expected)
+                }
+            }
+            assert extracts == 2
+        }
+
+        let t = writer_lower_auxiliaries(
+            id_tag_switch_fixture(3u64, repr, compiler.BirScalar.U8, false, false, false, false),
+            true,
+        )?
+        let f = writer_prepared(t)?
+        blood.prove.verify_bir_own(t.env.module, f)?
+        let expected = compiler.enum_tag_reg_scalar(t.env.module.enums[0])
+        assert !compiler.is_signed_int(expected)
+        assert compiler.bit_width(expected) == compiler.bit_width(compiler.enum_tag_scalar(t.env.module.enums[0]))
+        assert f.blocks.len() == 1
+        for inst in f.blocks[0].insts {
+            if inst.op is compiler.BirOp.ExtractEnumTag { dst, .. } {
+                let ty = f.reg_types[dst.to_u64()]
+                assert compiler.node_has_scalar(t.env.module.types[ty.to_u64()], expected)
+            }
+        }
+    }
 }
 
 test "emit_bir folds exhaustive identity enum-tag switches into a single trap-free block" {

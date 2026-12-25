@@ -1,7 +1,7 @@
 /// Unit tests for the unified proof kernel, `verify_proved_unit`, and `infer_bir` (`Mode.Infer`).
 namespace blood.prove;
 
-priv fn build_bir_cfg_raw(f: compiler.BirFunction, check_defs: bool) -> BirCfg fails { ProofInvalid } {
+priv fn build_bir_cfg_raw(f: compiler.BirFunction, check_defs: bool) -> BirCfg fails { BirFault } {
     let n = f.blocks.len(); let nr = f.reg_types.len(); let ns = f.slots.len(); let nu = n.to_u32()
     let def_block = std.buf.filled<u32>(nr, nu); let def_inst = std.buf.filled<u32>(nr, 0)
     let succ_off = std.buf.filled<u32>(n + 1, 0); let succ_vec: Vec<u32> = []; let flags = FnFlags {}
@@ -15,7 +15,9 @@ priv fn build_bir_cfg_raw(f: compiler.BirFunction, check_defs: bool) -> BirCfg f
             for def_opt in [d0, d1] {
                 if def_opt is Option.Some { value: d } {
                     let du = d.to_u64()
-                    if du >= nr { if check_defs { fail ProofInvalid { block: bi.to_u32(), inst: ii.to_u32(), kind: ProofSite.RegIndex, origin: inst.origin } } }
+                    if du >= nr {
+                        if check_defs { fail struct_fault(bi, ii, .DefRange, inst.origin) }
+                    }
                     else if def_block.get(du) != nu { def_block.set(du, std.u32.MAX) } else { def_block.set(du, bi.to_u32()); def_inst.set(du, ii.to_u32()) }
                 }
             }
@@ -28,7 +30,12 @@ priv fn build_bir_cfg_raw(f: compiler.BirFunction, check_defs: bool) -> BirCfg f
 
 priv fn walk_bir(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction, mode: Mode) -> Option<compiler.BirFunction> fails { ProofInvalid } {
     if f.blocks.len() == 0 { return Option.None }
-    let cfg = build_bir_cfg_raw(f, true)?
+    let cfg = try { build_bir_cfg_raw(f, true)? } catch {
+        BirFault { .. } => {
+            assert false
+            return .None
+        }
+    }
     let need = match mode { Mode.Check => cfg.flags.has_proof_sites, Mode.Infer => cfg.flags.has_infer_sites }
     if !need { return Option.None }
     let (pred_off, pred_from, idom, rank, kid_off, kid_to, tin, tout, reachable) = cfg_build_dom(f.blocks.len(), cfg.succ_off, cfg.succ_to)
@@ -54,7 +61,7 @@ pub fn compiler.place_ranges(m: compiler.BirModule, f: compiler.BirFunction, pla
 
 /// Digest-bound body witness kept in the prove test suite to pin exact-body certification;
 /// production emission uses `VerifiedUnit` (`verify_direct_unit`) and non-emitting callers use
-/// `VerifiedModule.check_unit` / `check_unit_with_memo` without packing or hashing `BirFunction`.
+/// `VerifiedModule.check_unit` without packing or hashing `BirFunction`.
 @derive(Copy)
 pub struct VerifiedBir { priv body: blood.Hash }
 
@@ -107,13 +114,15 @@ priv fn vb_transfer_inst(types: Vec<compiler.BirTypeNode>, f: compiler.BirFuncti
 
 /// One loop slot's step, from `f` alone rather than a walk's precomputed write scans.
 priv fn vb_cap_map(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction) -> VbCapMap {
-    let cfg = try { build_bir_cfg_raw(f, false)? } catch { ProofInvalid { .. } => return VbCapMap { all: [], has_mut: false, regs: [], slots: [] } }
+    let cfg = try { build_bir_cfg_raw(f, false)? } catch {
+        BirFault { .. } => return VbCapMap { all: [], has_mut: false, regs: [], slots: [] }
+    }
     vb_cap_map_with_defs(types, f, cfg)
 }
 
 /// One function's C25 element candidates from `f` alone rather than a shared `BirCfg`.
 priv fn vb_compute_slot_elem_cand(m: compiler.BirModule, f: compiler.BirFunction, mut om: OwnMemo) -> Vec<ElemCand> {
-    let cfg = try { build_bir_cfg_raw(f, false)? } catch { ProofInvalid { .. } => return [] }
+    let cfg = try { build_bir_cfg_raw(f, false)? } catch { BirFault { .. } => return [] }
     vb_compute_slot_elem_cand_with_cfg(m, f, cfg, mut om)
 }
 
@@ -135,11 +144,95 @@ priv fn vb_loop_slot_step(
     head: u64,
     slot: u32,
 ) -> LoopStep {
-    let cfg0 = try { build_bir_cfg_raw(f, false)? } catch { ProofInvalid { .. } => return LoopStep.Unknown }
+    let cfg0 = try { build_bir_cfg_raw(f, false)? } catch { BirFault { .. } => return .Unknown }
     let (pred_off, pred_from, idom, rank, kid_off, kid_to, tin, tout, reachable) = cfg_build_dom(f.blocks.len(), cfg0.succ_off, cfg0.succ_to)
     let cfg = BirCfg { pred_off, pred_from, idom, rank, kid_off, kid_to, tin, tout, reachable, ..cfg0 }
     let wi = vb_build_write_info(types, f, caps, true)
     vb_slot_step_lw(types, f, cfg, between, head, vb_loop_scan(f, cfg, caps, wi, between, head), slot)
+}
+
+/// Test-only in-place `Mode.Infer` + ownership wrapper that retains and rolls back edits on fault.
+priv fn infer_and_verify_unit_in(
+    m: compiler.BirModule,
+    mut f: compiler.BirFunction,
+) fails { BirFault } {
+    vb_module_types_ok(m, false)?
+    let om = own_memo(m)
+    let baked_consts = VbBakedConsts.Unbuilt
+    infer_and_verify_unit_with(m, mut om, mut baked_consts, mut f, .Retain)?
+}
+
+/// Test-only layered verifier wrapper (Structural -> Domain `Check` -> Ownership) with a caller
+/// `OwnMemo`; production non-emitting callers use [[VerifiedModule.check_unit]].
+priv fn check_unit_with_memo(
+    m: compiler.BirModule,
+    f: compiler.BirFunction,
+    mut om: OwnMemo,
+) fails { BirFault } {
+    vb_module_types_ok(m, true)?
+    let baked_consts = VbBakedConsts.Unbuilt
+    let seen_cbs = []
+    check_unit_types_checked(m, f, mut om, mut baked_consts, mut seen_cbs)?
+}
+
+/// Test-only wrapper around `vb_slot_step_lw_raw` with `check_once = true`.
+priv fn vb_slot_step_lw(
+    types: Vec<compiler.BirTypeNode>,
+    f: compiler.BirFunction,
+    cfg: BirCfg,
+    between: Vec<bool>,
+    head: u64,
+    lw: LoopWrites,
+    slot: u32,
+) -> LoopStep {
+    vb_slot_step_lw_raw(types, f, cfg, between, head, lw, slot, true)
+}
+
+/// Test-only wrapper around `vb_slot_sym_step_up_raw` with `check_once = true`.
+priv fn vb_slot_sym_step_up(
+    f: compiler.BirFunction,
+    cfg: BirCfg,
+    between: Vec<bool>,
+    head: u64,
+    written: Vec<bool>,
+    lw: LoopWrites,
+    init_spans: Vec<Option<Span>>,
+    slot: u32,
+) -> LoopStep {
+    vb_slot_sym_step_up_raw(f, cfg, between, head, written, lw, init_spans, slot, true)
+}
+
+/// Test-only wrapper around `walk_bir_cfg_consts` with no baked constants.
+priv fn walk_bir_cfg(
+    types: Vec<compiler.BirTypeNode>,
+    f: compiler.BirFunction,
+    cfg: BirCfg,
+    mode: Mode,
+) -> Option<compiler.BirFunction> fails { ProofInvalid } {
+    walk_bir_cfg_consts(types, f, cfg, mode, move [])?
+}
+
+/// Test-only wrapper around `bir_prior_src_with` with empty `types` and no field-alias hazard.
+priv fn bir_prior_src(f: compiler.BirFunction, bi: u64, ii: u64, slot: u32) -> Option<u32> {
+    bir_prior_src_with([], f, bi, ii, slot, false)
+}
+
+/// Test-only wrapper around `vb_compute_slot_field_local_with` computing `read_clean` inline.
+priv fn vb_compute_slot_field_local(
+    m: compiler.BirModule,
+    f: compiler.BirFunction,
+    mut om: OwnMemo,
+) -> Vec<bool> {
+    vb_compute_slot_field_local_with(m, f, mut om, vb_compute_read_clean_tys(m, f, om.abi))
+}
+
+/// Test-only wrapper around `vb_call_read_only_with` with no cached read-clean types.
+priv fn vb_call_read_only(
+    types: Vec<compiler.BirTypeNode>,
+    f: compiler.BirFunction,
+    op: compiler.BirOp,
+) -> bool {
+    vb_call_read_only_with(types, f, op, [])
 }
 
 priv fn vt_inst(op: compiler.BirOp) -> compiler.BirInst {
@@ -479,15 +572,35 @@ test "difference bounds use sparse high ids and reject a reachable cycle beyond 
 }
 
 
-test "the proof walk rejects a register def outside reg_types instead of borrowing type 0's range" {
-    let f = vt_fn([], [3], [vt_blk(0, [vt_inst(compiler.BirOp.Const { dst: 7, value: compiler.BirLiteral.Unit })], compiler.BirTerminator.Return { value: 0, origin: Option.None })])
-    assert vt_unit_err(vt_types(), f) is Option.Some { value: ProofInvalid { block, inst, kind } } && block == 0 && inst == 0 && kind is ProofSite.RegIndex
+test "check_unit_with_memo rejects a register def outside reg_types with DefRange" {
+    let m = compiler.empty_module()
+    m.types = vt_types()
+    let bad = vt_inst(.Const { dst: 7, value: .Unit })
+    let ret = compiler.BirTerminator.Return { value: 0, origin: .None }
+    let f = vt_fn([], [3], [vt_blk(0, [bad], ret)])
+    let om = own_memo(m)
+    assert try {
+        check_unit_with_memo(m, f, mut om)?
+        false
+    } catch {
+        BirFault { block: 0, inst: 0, kind: .Structural { rule: .DefRange }, .. } => true
+        BirFault { .. } => false
+    }
 }
 
-test "infer_bir leaves malformed BIR for the caller's verify_proved_unit to reject on RegIndex" {
-    let f = vt_fn([], [3], [vt_blk(0, [vt_inst(compiler.BirOp.Const { dst: 7, value: compiler.BirLiteral.Unit })], compiler.BirTerminator.Return { value: 0, origin: Option.None })])
-    let inferred = infer_bir(vt_types(), f)
-    assert vt_unit_err(vt_types(), inferred) is Option.Some { value: ProofInvalid { block, inst, kind } } && block == 0 && inst == 0 && kind is ProofSite.RegIndex
+test "infer_and_verify_unit rejects a register def outside reg_types with DefRange" {
+    let m = compiler.empty_module()
+    m.types = vt_types()
+    let bad = vt_inst(.Const { dst: 7, value: .Unit })
+    let ret = compiler.BirTerminator.Return { value: 0, origin: .None }
+    let f = vt_fn([], [3], [vt_blk(0, [bad], ret)])
+    assert try {
+        let _ = infer_and_verify_unit(m, move f)?
+        false
+    } catch {
+        BirFault { block: 0, inst: 0, kind: .Structural { rule: .DefRange }, .. } => true
+        BirFault { .. } => false
+    }
 }
 
 
@@ -3132,19 +3245,7 @@ priv fn vt_nan_join(b: compiler.Bounds) -> compiler.BirFunction {
     ])
 }
 
-test "torture: float NaN comparisons never contradict or prove OOB in kernel, Check, or Infer" {
-    let sc = DiffScratch {}
-    for fsp in [Span.Float32 { lo: 0.0f32, hi: 1.0f32, nan: true }, Span.Float64 { lo: 0.0, hi: 1.0, nan: true }] {
-        let ff = FlowFacts.new()
-        let x = ff.spans.len().to_u32()
-        ff.spans.push(Option.Some { value: fsp })
-        let ax = Aff { root: x, offset: 0 }
-        assert !FlowFacts.proves_le_with(ff, ax, ax, BoundKind.Inclusive, mut sc)
-        assert !FlowFacts.apply_guard_with(mut ff, CmpGuard { op: CmpOp.Ne, lhs: ax, rhs: ax }, true, mut sc)
-        assert !FlowFacts.apply_guard_with(mut ff, CmpGuard { op: CmpOp.Eq, lhs: ax, rhs: ax }, false, mut sc)
-        assert !FlowFacts.apply_guard_with(mut ff, CmpGuard { op: CmpOp.Le, lhs: ax, rhs: ax }, false, mut sc)
-    }
-
+test "torture: float NaN comparisons never contradict or prove OOB in Check or Infer" {
     for fsc in [compiler.BirScalar.F16, compiler.BirScalar.F32, compiler.BirScalar.F64] {
         let types = vt_types()
         types.push(compiler.BirTypeNode.Scalar { scalar: fsc })
@@ -4140,7 +4241,7 @@ test "a same-count branch rewrite past 16 edges still proves from its own outgoi
 /// The counters `head`'s guard bounds, over a real dominator tree: the decomposition itself, so a
 /// test pins the deduction and not only its downstream effect.
 priv fn vt_loop_conjs(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction, head: u64, ns_written: Vec<bool>) -> Vec<HeaderConj> {
-    let cfg0 = try { build_bir_cfg_raw(f, false)? } catch { ProofInvalid { .. } => return [] }
+    let cfg0 = try { build_bir_cfg_raw(f, false)? } catch { BirFault { .. } => return [] }
     let (pred_off, pred_from, idom, rank, kid_off, kid_to, tin, tout, reachable) = cfg_build_dom(f.blocks.len(), cfg0.succ_off, cfg0.succ_to)
     let cfg = BirCfg { pred_off, pred_from, idom, rank, kid_off, kid_to, tin, tout, reachable, ..cfg0 }
     let pool = bir_pool_new()
@@ -6660,6 +6761,8 @@ test "CCall ABI enforces R6 soundness invariants" {
     // 2. Same-call duplicate plain callbacks targeting the same function may not share the per-target TLS slot @__blood_cbctx_*.
     let m = vt_operand_module()
     let (_, ctx_ty) = vt_ccall_add_struct(mut m, "vt.r6.ctx", [compiler.BirField { name: "ffi_ctx", ty: VT_U64, private: true }], .Transparent, false)
+    let ctx_row = m.structs.len() - 1
+    m.structs[ctx_row].field_ranges = [.Some(compiler.STD_FFI_CTX_FIELD_RANGE)]
     let (res_def, res_ty) = vt_ccall_add_enum(mut m, "vt.r6.res", vt_ccall_ok_res_variants(VT_UNIT, VT_I32), .Default)
     let cb_cap = vt_ccall_add_fn(mut m, "vt.r6.cap", [compiler.BirParam { slot: 0, name: "x", ty: VT_I32, convention: .Read }], VT_UNIT, .None)
     let cb_cap_alias = vt_ccall_add_fn(mut m, "vt.r6.cap", [compiler.BirParam { slot: 0, name: "x", ty: VT_I32, convention: .Read }], VT_UNIT, .None)
@@ -6734,8 +6837,67 @@ test "CCall ABI enforces R6 soundness invariants" {
     assert vt_ops_rule(m, [vt_slot(0, ctx_ty)], [res_ty], [compiler.BirOp.CCall { dst: 0, errno: .None, sig: sig_ctx_fail_missing, args: [] }]) is .Some(.ParamType)
     let sig_ctx_short = compiler.CSignature { symbol: "c", kind: .Plain, params: [.Callback(0), .Handle(false), .Callback(1), .Handle(false)], ret: .Void, errno: false, variadic_from: .None, callbacks: [cc_ctx.clone(), cc_ctx], ctx_params: [1u8] }
     assert vt_ops_rule(m, [vt_slot(0, ctx_ty)], [VT_I32, VT_UNIT], [vt_zero(0, .I32), compiler.BirOp.CCall { dst: 1, errno: .None, sig: sig_ctx_short, args: [i0.clone(), c_slot.clone(), i0.clone(), c_slot.clone()] }]) is .Some(.ParamType)
-    let sig_ctx_excess = compiler.CSignature { symbol: "c", kind: .Plain, params: [.Callback(0), .Handle(false)], ret: .Void, errno: false, variadic_from: .None, callbacks: [cc_plain], ctx_params: [1u8] }
-    assert vt_ops_rule(m, [vt_slot(0, ctx_ty)], [VT_UNIT], [compiler.BirOp.CCall { dst: 0, errno: .None, sig: sig_ctx_excess, args: [c_slot] }]) is .None
+    let sig_ctx_excess = compiler.CSignature {
+        symbol: "c", kind: .Plain, params: [.Callback(0), .Handle(false)],
+        ret: .Void, errno: false, variadic_from: .None,
+        callbacks: [cc_plain.clone()], ctx_params: [1],
+    }
+    assert vt_ops_rule(
+        m, [vt_slot(0, ctx_ty)], [VT_UNIT],
+        [.CCall { dst: 0, errno: .None, sig: sig_ctx_excess, args: [c_slot.clone()] }],
+    ) is .None
+
+    // Unstamped user handle with `priv ffi_ctx: u64` is rejected as ctx and accepted as a handle.
+    let (_, fake_ty) = vt_ccall_add_struct(
+        mut m, "vt.r6.fakectx",
+        [compiler.BirField { name: "ffi_ctx", ty: VT_U64, private: true }], .Transparent, false,
+    )
+    let cb_fake = vt_ccall_add_fn(
+        mut m, "vt.r6.withfake",
+        [compiler.BirParam { slot: 0, name: "h", ty: fake_ty, convention: .Read }],
+        VT_UNIT, .None,
+    )
+    let sig_fake_outer = compiler.CSignature {
+        symbol: "c", kind: .Plain, params: [.Callback(0), .Handle(false)],
+        ret: .Void, errno: false, variadic_from: .None,
+        callbacks: [cc_plain.clone()], ctx_params: [1],
+    }
+    assert vt_ops_rule(
+        m, [vt_slot(0, fake_ty)], [VT_UNIT],
+        [.CCall { dst: 0, errno: .None, sig: sig_fake_outer, args: [c_slot.clone()] }],
+    ) is .Some(.ParamType)
+    let cc_fake_ctx = compiler.CCallback {
+        params: [.Handle(false)], ret: .Void, target: .Some(cb_fake),
+        captures: 0, ctx_param: .Some(0),
+    }
+    let sig_fake_cb = compiler.CSignature {
+        symbol: "c", kind: .Plain, params: [.Callback(0), .Handle(false)],
+        ret: .Void, errno: false, variadic_from: .None,
+        callbacks: [cc_fake_ctx], ctx_params: [1],
+    }
+    assert vt_ops_rule(
+        m, [vt_slot(0, ctx_ty)], [VT_UNIT],
+        [.CCall { dst: 0, errno: .None, sig: sig_fake_cb, args: [c_slot.clone()] }],
+    ) is .Some(.ParamType)
+    let cc_fake_plain = compiler.CCallback {
+        params: [.Handle(false)], ret: .Void, target: .Some(cb_fake), captures: 0,
+    }
+    let sig_ok_pair = compiler.CSignature {
+        symbol: "c", kind: .Plain, params: [.Callback(0), .Handle(false)],
+        ret: .Void, errno: false, variadic_from: .None, callbacks: [cc_fake_plain],
+    }
+    assert vt_ops_rule(
+        m, [vt_slot(0, fake_ty)], [VT_UNIT],
+        [.CCall { dst: 0, errno: .None, sig: sig_ok_pair, args: [c_slot.clone()] }],
+    ) is .None
+    let sig_ok_solo = compiler.CSignature {
+        symbol: "c", kind: .Plain, params: [.Handle(false)],
+        ret: .Void, errno: false, variadic_from: .None, callbacks: [],
+    }
+    assert vt_ops_rule(
+        m, [vt_slot(0, fake_ty)], [VT_UNIT],
+        [.CCall { dst: 0, errno: .None, sig: sig_ok_solo, args: [c_slot] }],
+    ) is .None
 }
 test "b915: writable slices admit public @repr(transparent) u64 wrappers and reject private handles" {
     let m = vt_operand_module()
@@ -7097,7 +7259,9 @@ test "direct calls require a signature and a reachable view depth" {
     unit.callees.clear()
     // A symbol alone still has no parameter types.
     unit.services.push(compiler.UnitService { slot: 1, target: 0 })
-    assert vt_ccall_direct_rule(unit)? is .Some(.Target)
+    assert try { check_direct_unit(unit)?; false } catch { BirFault { block, inst, kind, leaf, .. } => block == 0 && inst == 1 && kind is .Structural { rule: .Target } && leaf is .Some(0) }
+    let parent_unit = compiler.UnitInput { function: compiler.BirFunction { def: 0, ..unit.leaves[0].function.clone() }, leaves: [], ..unit.clone() }
+    assert try { check_direct_unit(parent_unit)?; false } catch { BirFault { block, inst, kind, leaf, .. } => block == 0 && inst == 1 && kind is .Structural { rule: .Target } && leaf is .None }
     unit.leaves.push(compiler.UnitLeaf { sym: "@fixture_target", function: callee })
     assert vt_ccall_direct_rule(unit)? is .Some(.ParamType)
 }
@@ -8294,14 +8458,22 @@ priv fn vt_const_row(def: u32, ty: u32, baked: Option<compiler.BirConstValue>) -
 priv fn vt_const_proof_err(m: compiler.BirModule, f: compiler.BirFunction) -> Option<ProofSite> {
     let om = own_memo(m)
     try { check_unit_with_memo(m, f, mut om)?; Option<ProofSite>.None } catch {
-        BirFault { kind: VerifyKind.Proof { site }, .. } => Option.Some { value: site }
-        BirFault { .. } => Option.Some { value: ProofSite.RegIndex }
+        BirFault { kind: .Proof { site }, .. } => .Some(site)
+        BirFault { .. } => {
+            assert false
+            .None
+        }
     }
 }
 
 priv fn vt_direct_proof_err(f: compiler.BirFunction, consts: Vec<compiler.UnitConstRef>) -> Option<ProofSite> {
     let sym = try { compiler.symbol_fn_syms_labeled(compiler.symbol_hash(compiler.public_symbol("vt.dir")), compiler.FnFallibility.Infallible, Option.None)? }
-        catch { compiler.BodyGap { .. } => return Option.Some { value: ProofSite.RegIndex } }
+        catch {
+            compiler.BodyGap { .. } => {
+                assert false
+                return .None
+            }
+        }
     let uin = compiler.UnitInput {
         target: "x86_64-unknown-linux-gnu", self_sym: sym, function: f.clone(), steps: compiler.StepCount.Off,
         located: false, unchecked_bounds: false, recoverable_handles: false,
@@ -8309,8 +8481,11 @@ priv fn vt_direct_proof_err(f: compiler.BirFunction, consts: Vec<compiler.UnitCo
         consts: consts.clone(), rt_decls: [], leaves: [],
     }
     try { check_direct_unit(uin)?; Option<ProofSite>.None } catch {
-        BirFault { kind: VerifyKind.Proof { site }, .. } => Option.Some { value: site }
-        BirFault { .. } => Option.Some { value: ProofSite.RegIndex }
+        BirFault { kind: .Proof { site }, .. } => .Some(site)
+        BirFault { .. } => {
+            assert false
+            .None
+        }
     }
 }
 
@@ -9809,7 +9984,7 @@ priv fn vt_c25_mod() -> compiler.BirModule {
     m
 }
 
-priv fn vt_c25_cfg(m: compiler.BirModule, f: compiler.BirFunction) -> BirCfg fails { ProofInvalid } {
+priv fn vt_c25_cfg(m: compiler.BirModule, f: compiler.BirFunction) -> BirCfg fails { BirFault } {
     let om = own_memo(m)
     let cfg0 = build_bir_cfg_raw(f, true)?
     let (pred_off, pred_from, idom, rank, kid_off, kid_to, tin, tout, reachable) = cfg_build_dom(f.blocks.len(), cfg0.succ_off, cfg0.succ_to)
@@ -9825,6 +10000,10 @@ priv fn vt_c25_check_err(m: compiler.BirModule, f: compiler.BirFunction) -> Opti
         Option<ProofInvalid>.None
     } catch {
         ProofInvalid { block, inst, kind, origin } => Option.Some { value: ProofInvalid { block, inst, kind, origin } }
+        BirFault { .. } => {
+            assert false
+            .None
+        }
     }
 }
 
@@ -11005,4 +11184,633 @@ test "own_cd: BufPushWithinCap propagates Task taint to place and dst and reject
     let m_dup = m_loc.clone()
     m_dup.functions[0].function.blocks[0].insts.push(vo_inst(compiler.BirOp.MakeEnum { dst: 18u32, enum_hash: res_def, variant_idx: 0u32, fields: [9u32] }, Option.None))
     assert vo_err(m_dup, thunk_ok) is Option.Some(OwnRule.LinearAtExit)
+}
+
+test "a two-pointer swap over a pushed buffer proves both symbolic indices and rejects forged bounds" {
+    let m = vt_c25_mod()
+    let chk = compiler.Bounds.Checked
+    let p_n = vt_place_of(0)
+    let p_perm = vt_place_of(1)
+    let p_perm_b = compiler.BirPlace { root: 1, projections: [compiler.BirProj.Field { field_idx: 0, field_ty: 6 }] }
+    let p_tmp_b = vt_place_of(2)
+    let p_perm1 = vt_place_of(3)
+    let p_perm1_b = compiler.BirPlace { root: 3, projections: [compiler.BirProj.Field { field_idx: 0, field_ty: 6 }] }
+    let p_idx = vt_place_of(4)
+    let p_ci = vt_place_of(5)
+    let p_i = vt_place_of(6)
+    let p_j = vt_place_of(7)
+    let p_r = vt_place_of(8)
+    let p_perm0 = vt_place_of(9)
+    let p_ri = vt_place_of(10)
+
+    let reg_tys: Vec<u32> = [
+        2, 2, 2, 6, 7,
+        6, 2, 6, 7,
+        2, 2, 1, 2, 2,
+        2, 2, 1, 2, 2, 2,
+        2, 2, 2, 1, 2, 2,
+        2, 2,
+        2, 2, 2, 1, 2, 2,
+        2, 2, 2, 2,
+    ]
+    let p_swap_a = compiler.BirPlace {
+        root: 1,
+        projections: [
+            compiler.BirProj.Field { field_idx: 0, field_ty: 6 },
+            compiler.BirProj.Index { index: 24, elem_ty: 2, bounds: chk },
+        ],
+    }
+    let p_swap_b = compiler.BirPlace {
+        root: 1,
+        projections: [
+            compiler.BirProj.Field { field_idx: 0, field_ty: 6 },
+            compiler.BirProj.Index { index: 25, elem_ty: 2, bounds: chk },
+        ],
+    }
+    let slots: Vec<compiler.BirSlot> = [
+        vt_slot(0, 2),
+        vt_slot(1, 7),
+        vt_slot(2, 6),
+        vt_slot(3, 7),
+        vt_slot(4, 2),
+        vt_slot(5, 2),
+        vt_slot(6, 2),
+        vt_slot(7, 2),
+        vt_slot(8, 2),
+        vt_slot(9, 2),
+        vt_slot(10, 2),
+        compiler.BirSlot { id: 11, name: "arg_n", ty: 2, kind: compiler.BirSlotKind.ParamValue },
+    ]
+    let f = vt_fn(
+        slots,
+        reg_tys,
+        [
+            vt_blk(0, [
+                vt_inst(compiler.BirOp.LoadPlace { dst: 0, place: vt_place_of(11) }),
+                vt_inst(compiler.BirOp.StorePlace { place: p_n.clone(), src: 0 }),
+                vt_u64(1, 0),
+                vt_u64(2, 1),
+                vt_inst(compiler.BirOp.BufFilled { dst: 3, count: 0, elem_ty: 2, elem: 1 }),
+                vt_inst(compiler.BirOp.MakeStruct { dst: 4, struct_hash: 10, fields: [3] }),
+                vt_inst(compiler.BirOp.StorePlace { place: p_perm.clone(), src: 4 }),
+                vt_inst(compiler.BirOp.BufNew { dst: 5, elem_ty: 2 }),
+                vo_inst(compiler.BirOp.StorePlace { place: p_tmp_b.clone(), src: 5 }, Option.Some(compiler.OwnershipOp.Fill { access: compiler.BirMem.Root { at: p_tmp_b.clone() }, src: compiler.BirValueUse.Consume { reg: 5 } })),
+                vt_inst(compiler.BirOp.LoadPlace { dst: 6, place: p_n.clone() }),
+                vt_inst(compiler.BirOp.BufGrowU8 { place: p_tmp_b.clone(), used: 1, new_cap: 6, bounds: chk }),
+                vo_inst(compiler.BirOp.TakeSlot { dst: 7, slot: 2 }, Option.Some(compiler.OwnershipOp.Take { dst: 7, access: compiler.BirMem.Root { at: p_tmp_b.clone() } })),
+                vt_inst(compiler.BirOp.MakeStruct { dst: 8, struct_hash: 10, fields: [7] }),
+                vo_inst(compiler.BirOp.StorePlace { place: p_perm1.clone(), src: 8 }, Option.Some(compiler.OwnershipOp.Fill { access: compiler.BirMem.Root { at: p_perm1.clone() }, src: compiler.BirValueUse.Consume { reg: 8 } })),
+                vt_inst(compiler.BirOp.StorePlace { place: p_idx.clone(), src: 1 }),
+            ], compiler.BirTerminator.Jump { target: 1 }),
+            vt_blk(1, [
+                vt_inst(compiler.BirOp.LoadPlace { dst: 9, place: p_idx.clone() }),
+                vt_inst(compiler.BirOp.LoadPlace { dst: 10, place: p_n.clone() }),
+                vt_inst(compiler.BirOp.Binary { dst: 11, operand_ty: 2, op: compiler.BirBinOp.Lt, lhs: 9, rhs: 10 }),
+            ], compiler.BirTerminator.Branch { cond: 11, then_bb: 2, else_bb: 3, weights: Option.None }),
+            vt_blk(2, [
+                vt_inst(compiler.BirOp.LoadPlace { dst: 12, place: p_idx.clone() }),
+                vt_inst(compiler.BirOp.BufPush { place: p_perm1_b.clone(), elem: 12 }),
+                vt_inst(compiler.BirOp.Binary { dst: 13, operand_ty: 2, op: compiler.BirBinOp.IntAddChecked, lhs: 12, rhs: 2 }),
+                vt_inst(compiler.BirOp.StorePlace { place: p_idx.clone(), src: 13 }),
+            ], compiler.BirTerminator.Jump { target: 1 }),
+            vt_blk(3, [
+                vt_inst(compiler.BirOp.StorePlace { place: p_ci.clone(), src: 1 }),
+                vt_inst(compiler.BirOp.StorePlace { place: p_r.clone(), src: 0 }),
+            ], compiler.BirTerminator.Jump { target: 4 }),
+            vt_blk(4, [
+                vt_inst(compiler.BirOp.LoadPlace { dst: 14, place: p_ci.clone() }),
+                vt_inst(compiler.BirOp.LoadPlace { dst: 15, place: p_n.clone() }),
+                vt_inst(compiler.BirOp.Binary { dst: 16, operand_ty: 2, op: compiler.BirBinOp.Lt, lhs: 14, rhs: 15 }),
+            ], compiler.BirTerminator.Branch { cond: 16, then_bb: 5, else_bb: 6, weights: Option.None }),
+            vt_blk(5, [
+                vt_inst(compiler.BirOp.LoadPlace { dst: 17, place: p_ci.clone() }),
+                vt_inst(compiler.BirOp.BufGet { dst: 18, source: compiler.BirBufRead.Place { place: p_perm1_b.clone() }, index: 17, bounds: chk, take: false }),
+                vt_inst(compiler.BirOp.BufSet { place: p_perm_b.clone(), index: 17, elem: 18, bounds: chk, taken: false }),
+                vt_inst(compiler.BirOp.Binary { dst: 19, operand_ty: 2, op: compiler.BirBinOp.IntAddChecked, lhs: 17, rhs: 2 }),
+                vt_inst(compiler.BirOp.StorePlace { place: p_ci.clone(), src: 19 }),
+            ], compiler.BirTerminator.Jump { target: 4 }),
+            vt_blk(6, [
+                vt_inst(compiler.BirOp.StorePlace { place: p_i.clone(), src: 1 }),
+                vt_inst(compiler.BirOp.BufGet { dst: 20, source: compiler.BirBufRead.Place { place: p_perm_b.clone() }, index: 1, bounds: chk, take: false }),
+                vt_inst(compiler.BirOp.StorePlace { place: p_j.clone(), src: 20 }),
+            ], compiler.BirTerminator.Jump { target: 7 }),
+            vt_blk(7, [
+                vt_inst(compiler.BirOp.LoadPlace { dst: 21, place: p_i.clone() }),
+                vt_inst(compiler.BirOp.LoadPlace { dst: 22, place: p_j.clone() }),
+                vt_inst(compiler.BirOp.Binary { dst: 23, operand_ty: 2, op: compiler.BirBinOp.Lt, lhs: 21, rhs: 22 }),
+            ], compiler.BirTerminator.Branch { cond: 23, then_bb: 8, else_bb: 9, weights: Option.None }),
+            vt_blk(8, [
+                vt_inst(compiler.BirOp.LoadPlace { dst: 24, place: p_i.clone() }),
+                vt_inst(compiler.BirOp.LoadPlace { dst: 25, place: p_j.clone() }),
+                vt_inst(compiler.BirOp.CheckBounds { place: p_perm_b.clone(), index: 24 }),
+                vt_inst(compiler.BirOp.CheckBounds { place: p_perm_b.clone(), index: 25 }),
+                vt_inst(compiler.BirOp.SwapPlaces { a: p_swap_a, b: p_swap_b }),
+                vt_inst(compiler.BirOp.Binary { dst: 26, operand_ty: 2, op: compiler.BirBinOp.IntAddChecked, lhs: 24, rhs: 2 }),
+                vt_inst(compiler.BirOp.StorePlace { place: p_i.clone(), src: 26 }),
+                vt_inst(compiler.BirOp.Binary { dst: 27, operand_ty: 2, op: compiler.BirBinOp.IntSubChecked, lhs: 25, rhs: 2 }),
+                vt_inst(compiler.BirOp.StorePlace { place: p_j.clone(), src: 27 }),
+            ], compiler.BirTerminator.Jump { target: 7 }),
+            vt_blk(9, [
+                vt_inst(compiler.BirOp.BufGet { dst: 28, source: compiler.BirBufRead.Place { place: p_perm1_b.clone() }, index: 1, bounds: chk, take: false }),
+                vt_inst(compiler.BirOp.StorePlace { place: p_perm0.clone(), src: 28 }),
+                vt_inst(compiler.BirOp.StorePlace { place: p_ri.clone(), src: 1 }),
+            ], compiler.BirTerminator.Jump { target: 10 }),
+            vt_blk(10, [
+                vt_inst(compiler.BirOp.LoadPlace { dst: 29, place: p_ri.clone() }),
+                vt_inst(compiler.BirOp.LoadPlace { dst: 30, place: p_r.clone() }),
+                vt_inst(compiler.BirOp.Binary { dst: 31, operand_ty: 2, op: compiler.BirBinOp.Lt, lhs: 29, rhs: 30 }),
+            ], compiler.BirTerminator.Branch { cond: 31, then_bb: 11, else_bb: 12, weights: Option.None }),
+            vt_blk(11, [
+                vt_inst(compiler.BirOp.LoadPlace { dst: 32, place: p_ri.clone() }),
+                vt_inst(compiler.BirOp.Binary { dst: 33, operand_ty: 2, op: compiler.BirBinOp.IntAddChecked, lhs: 32, rhs: 2 }),
+                vt_inst(compiler.BirOp.BufGet { dst: 34, source: compiler.BirBufRead.Place { place: p_perm1_b.clone() }, index: 33, bounds: chk, take: false }),
+                vt_inst(compiler.BirOp.BufSet { place: p_perm1_b.clone(), index: 32, elem: 34, bounds: chk, taken: false }),
+                vt_inst(compiler.BirOp.Binary { dst: 35, operand_ty: 2, op: compiler.BirBinOp.IntAddChecked, lhs: 32, rhs: 2 }),
+                vt_inst(compiler.BirOp.StorePlace { place: p_ri.clone(), src: 35 }),
+            ], compiler.BirTerminator.Jump { target: 10 }),
+            vt_blk(12, [
+                vt_inst(compiler.BirOp.LoadPlace { dst: 36, place: p_r.clone() }),
+                vt_inst(compiler.BirOp.LoadPlace { dst: 37, place: p_perm0.clone() }),
+                vt_inst(compiler.BirOp.BufSet { place: p_perm1_b.clone(), index: 36, elem: 37, bounds: chk, taken: false }),
+            ], compiler.BirTerminator.Return { value: 1, origin: Option.None }),
+        ],
+    )
+    f.params = [compiler.BirParam { name: "arg_n", slot: 11, ty: 2, convention: compiler.ParamConvention.Read }]
+    f.return_type = 2
+    let om = own_memo(m)
+    let cfg = build_bir_cfg_structural(m, f, mut om, true, true)?
+    cfg.slot_field_local = vb_compute_slot_field_local(m, f, mut om)
+    cfg.slot_elem_cand = vb_compute_slot_elem_cand_with_cfg(m, f, cfg, mut om)
+    assert cfg.slot_elem_cand.len() == 12u64
+    assert cfg.slot_elem_cand[1] is ElemCand.WrapBuf
+    assert cfg.slot_elem_cand[3] is ElemCand.WrapBuf
+    let inf = walk_bir_cfg(m.types, f, cfg, Mode.Infer)? ?? f.clone()
+    assert inf.blocks[5].insts[2].op is compiler.BirOp.BufSet { bounds: compiler.Bounds.Proved, .. }
+    assert inf.blocks[8].insts[4].op is compiler.BirOp.SwapPlaces { a, b }
+        && a.projections[1] is compiler.BirProj.Index { bounds: compiler.Bounds.Proved, .. }
+        && b.projections[1] is compiler.BirProj.Index { bounds: compiler.Bounds.Proved, .. }
+    let _ = walk_bir_cfg(m.types, inf, cfg, Mode.Check)?
+
+    // Adversarial 1: mutating `n` after filling `perm1` disqualifies `n` from `ImmBoundSlot`,
+    // so `j = perm[0]` no longer carries `< len(perm)` and `SwapPlaces` stays `Bounds.Checked`;
+    // forging `Bounds.Proved` is rejected by `Mode.Check`.
+    let f_mut_n = f.clone()
+    f_mut_n.blocks[3].insts.push(vt_inst(compiler.BirOp.StorePlace { place: p_n.clone(), src: 1 }))
+    let om1 = own_memo(m)
+    let cfg1 = build_bir_cfg_structural(m, f_mut_n, mut om1, true, true)?
+    cfg1.slot_field_local = vb_compute_slot_field_local(m, f_mut_n, mut om1)
+    cfg1.slot_elem_cand = vb_compute_slot_elem_cand_with_cfg(m, f_mut_n, cfg1, mut om1)
+    let inf1 = walk_bir_cfg(m.types, f_mut_n, cfg1, Mode.Infer)? ?? f_mut_n.clone()
+    assert inf1.blocks[8].insts[4].op is compiler.BirOp.SwapPlaces { b: b1, .. }
+        && b1.projections[1] is compiler.BirProj.Index { bounds: compiler.Bounds.Checked, .. }
+    let forged1 = inf1.clone()
+    forged1.blocks[8].insts[4].op = inf.blocks[8].insts[4].op.clone()
+    let om1f = own_memo(m)
+    let cfg1f = build_bir_cfg_structural(m, forged1, mut om1f, true, true)?
+    cfg1f.slot_field_local = vb_compute_slot_field_local(m, forged1, mut om1f)
+    cfg1f.slot_elem_cand = vb_compute_slot_elem_cand_with_cfg(m, forged1, cfg1f, mut om1f)
+    let rej1 = try { let _ = walk_bir_cfg(m.types, forged1, cfg1f, Mode.Check)?; false } catch { ProofInvalid { .. } => true }
+    assert rej1
+
+    // Adversarial 2: pushing an out-of-range value `n` (`!(n < n)`) into `perm1` clears `n`'s
+    // symbolic element-bound bit across the `perm1 -> perm` copy edge, leaving `SwapPlaces`
+    // `Bounds.Checked` and rejecting a forged `Bounds.Proved` in `Mode.Check`.
+    let f_oob_push = f.clone()
+    f_oob_push.blocks[3].insts.push(vt_inst(compiler.BirOp.BufPush { place: p_perm1_b.clone(), elem: 0 }))
+    let om2 = own_memo(m)
+    let cfg2 = build_bir_cfg_structural(m, f_oob_push, mut om2, true, true)?
+    cfg2.slot_field_local = vb_compute_slot_field_local(m, f_oob_push, mut om2)
+    cfg2.slot_elem_cand = vb_compute_slot_elem_cand_with_cfg(m, f_oob_push, cfg2, mut om2)
+    let inf2 = walk_bir_cfg(m.types, f_oob_push, cfg2, Mode.Infer)? ?? f_oob_push.clone()
+    assert inf2.blocks[8].insts[4].op is compiler.BirOp.SwapPlaces { b: b2, .. }
+        && b2.projections[1] is compiler.BirProj.Index { bounds: compiler.Bounds.Checked, .. }
+    let forged2 = inf2.clone()
+    forged2.blocks[8].insts[4].op = inf.blocks[8].insts[4].op.clone()
+    let om2f = own_memo(m)
+    let cfg2f = build_bir_cfg_structural(m, forged2, mut om2f, true, true)?
+    cfg2f.slot_field_local = vb_compute_slot_field_local(m, forged2, mut om2f)
+    cfg2f.slot_elem_cand = vb_compute_slot_elem_cand_with_cfg(m, forged2, cfg2f, mut om2f)
+    let rej2 = try { let _ = walk_bir_cfg(m.types, forged2, cfg2f, Mode.Check)?; false } catch { ProofInvalid { .. } => true }
+    assert rej2
+
+    // Adversarial 3: changing `while i < j` to `while i <= j` permits `i == j == 0`, so `j - 1`
+    // can underflow; `Mode.Infer` must keep `IntSubChecked` and `Mode.Check` must reject a forged `IntSubNoWrap`.
+    let f_le = f.clone()
+    f_le.blocks[7].insts[2] = vt_inst(compiler.BirOp.Binary { dst: 23, operand_ty: 2, op: compiler.BirBinOp.Le, lhs: 21, rhs: 22 })
+    let om3 = own_memo(m)
+    let cfg3 = build_bir_cfg_structural(m, f_le, mut om3, true, true)?
+    cfg3.slot_field_local = vb_compute_slot_field_local(m, f_le, mut om3)
+    cfg3.slot_elem_cand = vb_compute_slot_elem_cand_with_cfg(m, f_le, cfg3, mut om3)
+    let inf3 = walk_bir_cfg(m.types, f_le, cfg3, Mode.Infer)? ?? f_le.clone()
+    assert inf3.blocks[8].insts[7].op is compiler.BirOp.Binary { op: compiler.BirBinOp.IntSubChecked, .. }
+    let forged3 = inf3.clone()
+    forged3.blocks[8].insts[7] = vt_inst(compiler.BirOp.Binary { dst: 27, operand_ty: 2, op: compiler.BirBinOp.IntSubNoWrap, lhs: 25, rhs: 2 })
+    let om3f = own_memo(m)
+    let cfg3f = build_bir_cfg_structural(m, forged3, mut om3f, true, true)?
+    cfg3f.slot_field_local = vb_compute_slot_field_local(m, forged3, mut om3f)
+    cfg3f.slot_elem_cand = vb_compute_slot_elem_cand_with_cfg(m, forged3, cfg3f, mut om3f)
+    let rej3 = try { let _ = walk_bir_cfg(m.types, forged3, cfg3f, Mode.Check)?; false } catch { ProofInvalid { .. } => true }
+    assert rej3
+
+    // Adversarial 4: a whole-place `LoadPlace` with `OwnershipOp.Read` is only allowed when its
+    // destination register has 0 uses; using `dst` prunes the slot from `ElemCand`.
+    let f_live_ld = f.clone()
+    let r_whole = f_live_ld.reg_types.len().to_u32()
+    f_live_ld.reg_types.push(7u32)
+    let r_copy = f_live_ld.reg_types.len().to_u32()
+    f_live_ld.reg_types.push(7u32)
+    f_live_ld.blocks[6].insts.push(vo_inst(
+        compiler.BirOp.LoadPlace { dst: r_whole, place: p_perm.clone() },
+        Option.Some(compiler.OwnershipOp.Read { dst: r_whole, access: compiler.BirMem.Root { at: p_perm.clone() }, loan: 0u32 }),
+    ))
+    let om4_dead = own_memo(m)
+    let cfg4_dead = build_bir_cfg_structural(m, f_live_ld, mut om4_dead, true, true)?
+    let cands_dead = vb_compute_slot_elem_cand_with_cfg(m, f_live_ld, cfg4_dead, mut om4_dead)
+    assert cands_dead.len() > 1u64 && cands_dead[1] is ElemCand.WrapBuf
+    f_live_ld.blocks[6].insts.push(vt_inst(compiler.BirOp.Copy { dst: r_copy, src: r_whole }))
+    let om4_live = own_memo(m)
+    let cfg4_live = build_bir_cfg_structural(m, f_live_ld, mut om4_live, true, true)?
+    let cands_live = vb_compute_slot_elem_cand_with_cfg(m, f_live_ld, cfg4_live, mut om4_live)
+    assert cands_live.len() == cands_dead.len() && cands_live[1] is .None && cands_live[3] is .WrapBuf(_)
+}
+
+test "element helper collection excludes exposed scalar slots and bails on raw address exposure" {
+    let m = vt_c25_mod()
+    let f = vt_fn(
+        [
+            compiler.BirSlot { kind: .ParamValue, ..vt_slot(0, 2) },
+            compiler.BirSlot { kind: .ParamValue, ..vt_slot(1, 2) },
+        ],
+        [0],
+        [vt_blk(0, [vt_inst(.Const { dst: 0, value: .Unit })], .Return { value: 0, origin: .None })],
+    )
+    f.params = [
+        compiler.BirParam { name: "a", slot: 0, ty: 2, convention: .Read },
+        compiler.BirParam { name: "b", slot: 1, ty: 2, convention: .Read },
+    ]
+    let om = own_memo(m)
+    let cfg = build_bir_cfg_structural(m, f, mut om, true, true)?
+    assert !cfg.flags.has_field_alias_hazard
+    let wi_clean = VbWriteInfo {
+        off: [], slots: [], block_blind: [], block_hazard: [],
+        blind_slots: [], scalar_slots: [], exposed_slots: [],
+    }
+    let (imm_clean, _) = vb_collect_elem_helpers(m.types, f, cfg, wi_clean)
+    assert imm_clean.len() == 2
+    let wi_scalar = VbWriteInfo { scalar_slots: [0], ..wi_clean.clone() }
+    let (imm_scalar, _) = vb_collect_elem_helpers(m.types, f, cfg, wi_scalar)
+    assert imm_scalar.len() == 1 && imm_scalar[0].slot == 1
+    let wi_addr = VbWriteInfo { addr_exposed: [true, false], ..wi_clean }
+    let (imm_addr, _) = vb_collect_elem_helpers(m.types, f, cfg, wi_addr)
+    assert imm_addr.len() == 0
+}
+
+test "swap triple matching shares bounds modes and rejects overflow, ownership, and mismatches" {
+    let fld: compiler.BirProj = .Field { field_idx: 0, field_ty: 1 }
+    let base = compiler.BirPlace { root: 0, projections: [fld] }
+    let sw_a = compiler.BirPlace { root: 0, projections: [fld, .Index { index: 1, elem_ty: 2, bounds: .Checked }] }
+    let sw_b = compiler.BirPlace { root: 0, projections: [fld, .Index { index: 2, elem_ty: 2, bounds: .Proved }] }
+    let cb_a = vt_inst(.CheckBounds { place: base.clone(), index: 1 })
+    let cb_b = vt_inst(.CheckBounds { place: base.clone(), index: 2 })
+    let sw = vt_inst(.SwapPlaces { a: sw_a, b: sw_b })
+    let insts: Vec<compiler.BirInst> = [cb_a.clone(), cb_b.clone(), sw.clone()]
+    assert compiler.bir_swap_triple_bounds(insts, 0) is .Some((.Checked, .Proved))
+    assert vb_is_swap_precheck(insts, 0) && vb_is_swap_precheck(insts, 1) && !vb_is_swap_precheck(insts, 2)
+    assert compiler.bir_swap_triple_bounds([], 0) is .None
+    assert compiler.bir_swap_triple_bounds([cb_a.clone(), cb_b.clone()], 0) is .None
+    assert compiler.bir_swap_triple_bounds(insts, 1) is .None
+    assert compiler.bir_swap_triple_bounds(insts, std.u64.MAX) is .None
+    assert compiler.bir_swap_triple_bounds(insts, std.u64.MAX - 1) is .None
+    assert compiler.bir_swap_triple_bounds([
+        cb_a.clone(),
+        cb_b.clone(),
+        vt_inst(.SwapPlaces {
+            a: compiler.BirPlace { root: 0, projections: [fld, .Index { index: 1, elem_ty: 2, bounds: .IndexMax(7) }] },
+            b: compiler.BirPlace { root: 0, projections: [fld, .Index { index: 2, elem_ty: 2, bounds: .Checked }] },
+        }),
+    ], 0) is .Some((.IndexMax(7), .Checked))
+    assert compiler.bir_swap_triple_bounds([vo_inst(.CheckBounds { place: base.clone(), index: 1 }, .Some(.End(0))), cb_b, sw.clone()], 0) is .None
+    assert compiler.bir_swap_triple_bounds([cb_a, vt_inst(.CheckBounds { place: base, index: 3 }), sw], 0) is .None
+    let deref: compiler.BirProj = .Deref { elem_ty: 1, mutable: true }
+    let deref_base = compiler.BirPlace { root: 0, projections: [deref] }
+    assert compiler.bir_swap_triple_bounds([
+        vt_inst(.CheckBounds { place: deref_base.clone(), index: 1 }),
+        vt_inst(.CheckBounds { place: deref_base, index: 2 }),
+        vt_inst(.SwapPlaces {
+            a: compiler.BirPlace { root: 0, projections: [deref, .Index { index: 1, elem_ty: 2, bounds: .Proved }] },
+            b: compiler.BirPlace { root: 0, projections: [deref, .Index { index: 2, elem_ty: 2, bounds: .Proved }] },
+        }),
+    ], 0) is .None
+}
+
+priv fn vt_probe_div_shr(op: compiler.BirBinOp, base_lo: u64, base_hi: u64, offset: i64, rl: u64, rh: u64) -> (bool, u64, i64) {
+    let m = vt_c25_mod()
+    let f = vdop_fn([], [2, 2, 2])
+    let pool = bir_pool_new()
+    let env = vdop_env(3, 0)
+    let bv = vb_mint(mut pool, mut env, .Some(.Unsigned { bits: 64, lo: base_lo, hi: base_hi }))
+    let rv = vb_mint(mut pool, mut env, .Some(.Unsigned { bits: 64, lo: rl, hi: rh }))
+    vb_set_reg(mut env, 0, Aff { root: bv, offset })
+    vb_set_reg(mut env, 1, Aff { root: rv, offset: 0 })
+    vb_transfer_bin(m.types, f, mut pool, mut env, 2, 2, op, 0, 1)
+    let strict = vb_proves_lt(mut pool.sc, env, 2, vb_reg(env, 0))
+    let nz_len = env.nz_bounds.len()
+    let nz_c = if nz_len > 0 { env.nz_bounds[0].c } else { 0 }
+    (strict, nz_len, nz_c)
+}
+
+test "reserved buffer init cache populates lazily and matches drop, reserve, and take rules" {
+    let p1 = vt_place_of(1)
+    let p2 = vt_place_of(2)
+    let p3 = vt_place_of(3)
+    let p4 = vt_place_of(4)
+    let p5 = vt_place_of(5)
+    let f = vt_fn(
+        [
+            compiler.BirSlot { kind: .ParamValue, ..vt_slot(0, 6) },
+            vt_slot(1, 6),
+            vt_slot(2, 6),
+            vt_slot(3, 6),
+            vt_slot(4, 6),
+            vt_slot(5, 6),
+        ],
+        [6, 6, 2, 2, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6],
+        [
+            vt_blk(0, [
+                vt_u64(2, 0),
+                vt_u64(3, 8),
+                vt_inst(.DropSlot(1)),
+                vt_inst(.TakeSlot { dst: 0, slot: 0 }),
+                vt_inst(.DropSlot(2)),
+                vt_inst(.BufNew { dst: 10, elem_ty: 2 }),
+                vt_inst(.StorePlace { place: p2, src: 10 }),
+                vt_inst(.TakeSlot { dst: 4, slot: 2 }),
+            ], .Jump { target: 1 }),
+            vt_blk(1, [
+                vt_inst(.BufNew { dst: 1, elem_ty: 2 }),
+                vo_inst(.StorePlace { place: p1.clone(), src: 1 }, .Some(.Fill { access: .Root(p1.clone()), src: .Consume(1) })),
+                vt_inst(.BufTruncate { place: p1.clone(), len: 2 }),
+                vt_inst(.BufGrowU8 { place: p1.clone(), used: 2, new_cap: 3, bounds: .Checked }),
+                vo_take_slot(5, 1),
+                vo_inst(.ContractEnd, .Some(.Drop { access: .Root(p1), flag: .None, reuse: .None })),
+                vt_inst(.BufNew { dst: 11, elem_ty: 2 }),
+                vt_inst(.StorePlace { place: p3, src: 11 }),
+                vt_inst(.DropSlot(3)),
+                vt_inst(.TakeSlot { dst: 6, slot: 3 }),
+                vt_inst(.BufNew { dst: 12, elem_ty: 2 }),
+                vt_inst(.StorePlace { place: p4.clone(), src: 12 }),
+                vo_inst(.BufGrowU8 { place: p4.clone(), used: 2, new_cap: 3, bounds: .Checked }, .Some(.Read { dst: 7, access: .Root(p4), loan: 0 })),
+                vt_inst(.TakeSlot { dst: 8, slot: 4 }),
+                vt_inst(.BufNew { dst: 13, elem_ty: 2 }),
+                vt_inst(.StorePlace { place: p5.clone(), src: 13 }),
+                vt_inst(.BufTruncate { place: p5, len: 2 }),
+                vt_inst(.TakeSlot { dst: 9, slot: 5 }),
+            ], .Return { value: 2, origin: .None }),
+        ],
+    )
+    f.return_type = 2
+    let cache: Option<Vec<ReservedBufSlot>> = .None
+    // Ineligible `ParamValue` take leaves the cache unpopulated.
+    assert vb_reserved_buf_init_src(f, .U64, 0, 3, 0, mut cache) is .None
+    assert cache is .None
+    // Earlier-block `DropSlot`, `Fill` store, `BufTruncate`, `BufGrowU8`, `Take`, `ContractEnd` drop.
+    assert vb_reserved_buf_init_src(f, .U64, 1, 4, 5, mut cache) is .Some(1)
+    assert cache is .Some(_)
+    // Same cached index rejects `BufGrowU8` for `U8`, accepts `BufTruncate`-only slot for `U8`.
+    assert vb_reserved_buf_init_src(f, .U8, 1, 4, 5, mut cache) is .None
+    assert vb_reserved_buf_init_src(f, .U8, 1, 17, 9, mut cache) is .Some(13)
+    // Same-block drop before store, drop between store and take, and ownership-annotated `BufGrowU8` fail.
+    assert vb_reserved_buf_init_src(f, .U64, 0, 7, 4, mut cache) is .None
+    assert vb_reserved_buf_init_src(f, .U64, 1, 9, 6, mut cache) is .None
+    assert vb_reserved_buf_init_src(f, .U64, 1, 13, 8, mut cache) is .None
+}
+
+test "element helper collection caches block cycle membership across acyclic, cyclic, and unreachable blocks" {
+    let m = vt_c25_mod()
+    let f = vt_fn(
+        [vt_slot(0, 2), vt_slot(1, 2), vt_slot(2, 2), vt_slot(3, 2), vt_slot(4, 2), vt_slot(5, 2), vt_slot(6, 2)],
+        [0, 1, 2],
+        [
+            vt_blk(0, [
+                vt_inst(.Const { dst: 0, value: .Unit }),
+                vt_inst(.Const { dst: 1, value: .Bool(false) }),
+                vt_u64(2, 7),
+                vt_inst(.StorePlace { place: vt_place_of(0), src: 2 }),
+            ], .Jump { target: 1 }),
+            vt_blk(1, [vt_inst(.StorePlace { place: vt_place_of(1), src: 2 })], .Branch { cond: 1, then_bb: 1, else_bb: 2, weights: .None }),
+            vt_blk(2, [vt_inst(.StorePlace { place: vt_place_of(2), src: 2 })], .Jump { target: 3 }),
+            vt_blk(3, [vt_inst(.StorePlace { place: vt_place_of(3), src: 2 })], .Branch { cond: 1, then_bb: 2, else_bb: 4, weights: .None }),
+            vt_blk(4, [vt_inst(.StorePlace { place: vt_place_of(4), src: 2 })], .Jump { target: 5 }),
+            vt_blk(5, [vt_inst(.StorePlace { place: vt_place_of(5), src: 2 })], .Return { value: 0, origin: .None }),
+            vt_blk(6, [vt_inst(.StorePlace { place: vt_place_of(6), src: 2 })], .Return { value: 0, origin: .None }),
+        ],
+    )
+    let cfg = vt_c25_cfg(m, f)?
+    let in_cycle = vb_blocks_in_cycle(cfg)
+    assert !in_cycle[0] && in_cycle[1] && in_cycle[2] && in_cycle[3] && !in_cycle[4] && !in_cycle[5] && in_cycle[6]
+    let wi = vb_build_write_info(m.types, f, vb_cap_map(m.types, f), false)
+    let (imm, _) = vb_collect_elem_helpers(m.types, f, cfg, wi)
+    assert imm.len() == 3 && imm[0].slot == 0 && imm[1].slot == 4 && imm[2].slot == 5
+
+    // Forward-only CFG with a self-loop exercises the early return without descending edges.
+    let f_fwd = vt_fn([], [0, 1], [
+        vt_blk(0, [vt_inst(.Const { dst: 0, value: .Unit }), vt_inst(.Const { dst: 1, value: .Bool(false) })], .Jump { target: 1 }),
+        vt_blk(1, [], .Branch { cond: 1, then_bb: 1, else_bb: 2, weights: .None }),
+        vt_blk(2, [], .Return { value: 0, origin: .None }),
+    ])
+    let in_fwd = vb_blocks_in_cycle(vt_c25_cfg(m, f_fwd)?)
+    assert !in_fwd[0] && in_fwd[1] && !in_fwd[2]
+}
+
+test "unsigned division and right shift emit strict bounds and nz_bounds only at valid boundaries" {
+    let (s_div_ok, nz_div_ok, _) = vt_probe_div_shr(.IntDivChecked, 1, 10, 0, 2, 3)
+    assert s_div_ok && nz_div_ok == 0
+    let (s_div_nz, nz_div_nz, c_div_nz) = vt_probe_div_shr(.IntDivChecked, 0, 10, 0, 2, 3)
+    assert !s_div_nz && nz_div_nz == 1 && c_div_nz == -1
+    let (s_div_neg, nz_div_neg, c_div_neg) = vt_probe_div_shr(.IntDivChecked, 1, 10, -1, 2, 3)
+    assert !s_div_neg && nz_div_neg == 1 && c_div_neg == -2
+    let (s_div_one, nz_div_one, _) = vt_probe_div_shr(.IntDivChecked, 5, 10, 0, 1, 2)
+    assert !s_div_one && nz_div_one == 0
+    let (s_div_pos, nz_div_pos, _) = vt_probe_div_shr(.IntDivChecked, 0, 10, 1, 2, 3)
+    assert s_div_pos && nz_div_pos == 0
+    let hi_min = std.i64.MAX.to_u64() + 1
+    let (s_div_min, nz_div_min, _) = vt_probe_div_shr(.IntDivChecked, hi_min, std.u64.MAX, std.i64.MIN, 2, 3)
+    assert !s_div_min && nz_div_min == 0
+
+    let (s_shr_ok, nz_shr_ok, _) = vt_probe_div_shr(.ShrChecked, 1, 10, 0, 1, 2)
+    assert s_shr_ok && nz_shr_ok == 0
+    let (s_shr_nz, nz_shr_nz, c_shr_nz) = vt_probe_div_shr(.ShrChecked, 0, 10, 0, 1, 2)
+    assert !s_shr_nz && nz_shr_nz == 1 && c_shr_nz == -1
+    let (s_shr_neg, nz_shr_neg, c_shr_neg) = vt_probe_div_shr(.ShrChecked, 1, 10, -1, 1, 2)
+    assert !s_shr_neg && nz_shr_neg == 1 && c_shr_neg == -2
+    let (s_shr_zero, nz_shr_zero, _) = vt_probe_div_shr(.ShrChecked, 5, 10, 0, 0, 1)
+    assert !s_shr_zero && nz_shr_zero == 0
+    let (s_shr_pos, nz_shr_pos, _) = vt_probe_div_shr(.ShrChecked, 0, 10, 1, 1, 2)
+    assert s_shr_pos && nz_shr_pos == 0
+    let (s_shr_min, nz_shr_min, _) = vt_probe_div_shr(.ShrChecked, hi_min, std.u64.MAX, std.i64.MIN, 1, 2)
+    assert !s_shr_min && nz_shr_min == 0
+
+    let m = vt_c25_mod()
+    let p_s = vt_place_of(0)
+    let ops: Vec<(compiler.BirBinOp, u64)> = [(.IntDivChecked, 2), (.ShrChecked, 1)]
+    for (op, rhs_k) in ops {
+        let f_guard = vt_fn([vt_slot(0, 11)], [0, 2, 2, 2, 1, 2, 2], [
+            vt_blk(0, [
+                vt_inst(.Const { dst: 0, value: .Unit }),
+                vt_inst(.SliceLen { dst: 1, place: p_s.clone() }),
+                vt_u64(2, 0),
+                vt_u64(3, rhs_k),
+                vt_inst(.Binary { dst: 4, operand_ty: 2, op: .Lt, lhs: 2, rhs: 1 }),
+            ], .Branch { cond: 4, then_bb: 1, else_bb: 2, weights: .None }),
+            vt_blk(1, [
+                vt_inst(.Binary { dst: 5, operand_ty: 2, op, lhs: 1, rhs: 3 }),
+                vt_inst(.LoadPlace { dst: 6, place: dpt_place_idx(0, 5, .Checked) }),
+            ], .Return { value: 0, origin: .None }),
+            vt_blk(2, [], .Return { value: 0, origin: .None }),
+        ])
+        let inf_g = walk_bir(m.types, f_guard, .Infer)? ?? move f_guard
+        let .LoadPlace { place: gp, .. } = inf_g.blocks[1].insts[1].op else { assert false; return }
+        assert gp.projections[0] is .Index { bounds: .Proved, .. }
+        assert vt_unit_err(m.types, inf_g) is .None
+
+        let f_raw = vt_fn([vt_slot(0, 11)], [0, 2, 2, 2, 2], [
+            vt_blk(0, [
+                vt_inst(.Const { dst: 0, value: .Unit }),
+                vt_inst(.SliceLen { dst: 1, place: p_s.clone() }),
+                vt_u64(2, rhs_k),
+                vt_inst(.Binary { dst: 3, operand_ty: 2, op, lhs: 1, rhs: 2 }),
+                vt_inst(.LoadPlace { dst: 4, place: dpt_place_idx(0, 3, .Checked) }),
+            ], .Return { value: 0, origin: .None }),
+        ])
+        let inf_r = walk_bir(m.types, f_raw, .Infer)? ?? move f_raw
+        let .LoadPlace { place: rp, .. } = inf_r.blocks[0].insts[4].op else { assert false; return }
+        assert rp.projections[0] is .Index { bounds: .Checked, .. }
+        inf_r.blocks[0].insts[4] = vt_inst(.LoadPlace { dst: 4, place: dpt_place_idx(0, 3, .Proved) })
+        assert vt_unit_err(m.types, inf_r) is .Some(ProofInvalid { block: 0, inst: 4, kind: .IndexBounds, .. })
+    }
+}
+
+priv fn vt_buf_cand_for(
+    m: compiler.BirModule,
+    bty: u32,
+    ety: u32,
+    move extra: Vec<compiler.BirInst>,
+) -> Vec<ElemCand> fails { BirFault } {
+    let p0 = vt_place_of(0)
+    let insts: Vec<compiler.BirInst> = [
+        vt_inst(.Const { dst: 0, value: .Unit }),
+        vt_u64(1, 0),
+        vt_u64(2, 4),
+        vt_inst(.BufNew { dst: 3, elem_ty: ety }),
+        vt_inst(.StorePlace { place: p0.clone(), src: 3 }),
+        vt_inst(.BufGet { dst: 4, source: .Place(p0), index: 1, bounds: .Checked, take: false }),
+    ]
+    for e in move extra { insts.push(e) }
+    let f = vt_fn([vt_slot(0, bty)], [0, 2, 2, bty, ety, bty, bty], [vt_blk(0, insts, .Return { value: 0, origin: .None })])
+    vt_c25_cfg(m, f)?.slot_elem_cand
+}
+
+test "buffer reserve, truncate, and dead End loads preserve candidates while only non-u8 grow keeps length" {
+    let m = vt_c25_mod()
+    let u8_ty = m.types.len().to_u32()
+    m.types.push(.Scalar(.U8))
+    let buf_u8_ty = m.types.len().to_u32()
+    m.types.push(.Buf(u8_ty))
+    let p0 = vt_place_of(0)
+    let grow_inst = vt_inst(.BufGrowU8 { place: p0.clone(), used: 1, new_cap: 2, bounds: .Checked })
+    let trunc_inst = vt_inst(.BufTruncate { place: p0.clone(), len: 1 })
+    assert vt_buf_cand_for(m, buf_u8_ty, u8_ty, [grow_inst.clone()])?.len() == 0
+    assert vt_buf_cand_for(m, buf_u8_ty, u8_ty, [trunc_inst.clone()])?[0] is .Buf(.U8)
+    assert vt_buf_cand_for(m, 6, 2, [grow_inst.clone()])?[0] is .Buf(.U64)
+    assert vt_buf_cand_for(m, 6, 2, [trunc_inst.clone()])?[0] is .Buf(.U64)
+    let dead_end = vo_inst(.LoadPlace { dst: 5, place: p0 }, .Some(.End(0)))
+    assert vt_buf_cand_for(m, 6, 2, [dead_end.clone()])?[0] is .Buf(.U64)
+    assert vt_buf_cand_for(m, 6, 2, [dead_end, vt_inst(.Copy { dst: 6, src: 5 })])?.len() == 0
+
+    let caps = VbCapMap { all: [], has_mut: false, regs: [], slots: [] }
+    let f_len = vdop_fn([vt_slot(0, buf_u8_ty), vt_slot(1, 6)], [2, 2, 2])
+    let pool = bir_pool_new()
+    let env = vdop_env(3, 2)
+    vdop_set_slot_len(mut pool, mut env, 0, 4)
+    vdop_set_slot_len(mut pool, mut env, 1, 4)
+    let wbuf: Vec<u32> = []
+    vb_transfer_inst_fast(m.types, f_len, caps, [], [], mut wbuf, mut pool, mut env, grow_inst)
+    vb_transfer_inst_fast(m.types, f_len, caps, [], [], mut wbuf, mut pool, mut env, vt_inst(.BufGrowU8 { place: vt_place_of(1), used: 1, new_cap: 2, bounds: .Checked }))
+    let len0 = vb_slot_len(m.types, f_len, mut pool, mut env, 0)
+    assert !vb_len_at_least(env.facts, len0, 4)
+    let len1 = vb_slot_len(m.types, f_len, mut pool, mut env, 1)
+    assert vb_len_at_least(env.facts, len1, 4)
+    vdop_set_slot_len(mut pool, mut env, 0, 4)
+    vb_transfer_inst_fast(m.types, f_len, caps, [], [], mut wbuf, mut pool, mut env, trunc_inst)
+    let len0_after = vb_slot_len(m.types, f_len, mut pool, mut env, 0)
+    assert !vb_len_at_least(env.facts, len0_after, 4)
+    vb_transfer_inst_fast(m.types, f_len, caps, [], [], mut wbuf, mut pool, mut env, vt_inst(.BufTruncate { place: vt_place_of(1), len: 0 }))
+    let len1_after = vb_slot_len(m.types, f_len, mut pool, mut env, 1)
+    assert !vb_len_at_least(env.facts, len1_after, 4)
+}
+
+priv fn vt_buf_filled_sym_fn(count_reg: u32, probe: compiler.Bounds) -> compiler.BirFunction {
+    let p_n = vt_place_of(0)
+    let p_s1 = vt_place_of(1)
+    let p_s2 = vt_place_of(2)
+    let f = vt_fn(
+        [compiler.BirSlot { kind: .ParamValue, ..vt_slot(0, 2) }, vt_slot(1, 6), vt_slot(2, 6)],
+        [0, 2, 2, 2, 2, 1, 2, 6, 6, 2, 2],
+        [
+            vt_blk(0, [
+                vt_inst(.Const { dst: 0, value: .Unit }),
+                vt_u64(1, 0),
+                vt_u64(2, 1),
+                vt_inst(.LoadPlace { dst: 3, place: p_n }),
+                vt_inst(.Binary { dst: 4, operand_ty: 2, op: .IntAddChecked, lhs: 3, rhs: 2 }),
+                vt_inst(.BufFilled { dst: 7, count: count_reg, elem_ty: 2, elem: 1 }),
+                vt_inst(.StorePlace { place: p_s1.clone(), src: 7 }),
+                vt_inst(.Binary { dst: 5, operand_ty: 2, op: .Lt, lhs: 1, rhs: 3 }),
+            ], .Branch { cond: 5, then_bb: 1, else_bb: 2, weights: .None }),
+            vt_blk(1, [
+                vt_inst(.Binary { dst: 6, operand_ty: 2, op: .IntSubNoWrap, lhs: 3, rhs: 2 }),
+                vt_inst(.BufPush { place: p_s1.clone(), elem: 6 }),
+                vt_inst(.BufGet { dst: 9, source: .Place(p_s1), index: 1, bounds: .Checked, take: false }),
+                vt_inst(.BufFilled { dst: 8, count: 3, elem_ty: 2, elem: 1 }),
+                vt_inst(.StorePlace { place: p_s2.clone(), src: 8 }),
+                vt_inst(.BufGet { dst: 10, source: .Place(p_s2), index: 9, bounds: probe, take: false }),
+            ], .Return { value: 0, origin: .None }),
+            vt_blk(2, [], .Return { value: 0, origin: .None }),
+        ],
+    )
+    f.params = [compiler.BirParam { name: "n", slot: 0, ty: 2, convention: .Read }]
+    f
+}
+
+test "BufFilled zero fill rejects symbolic element bound when count exceeds the bound slot" {
+    let m = vt_c25_mod()
+    let f_ok = vt_buf_filled_sym_fn(3, .Checked)
+    let inf_ok = walk_bir_cfg(m.types, f_ok, vt_c25_cfg(m, f_ok)?, .Infer)? ?? move f_ok
+    assert inf_ok.blocks[1].insts[5].op is .BufGet { bounds: .Proved, .. }
+    assert vt_c25_check_err(m, vt_buf_filled_sym_fn(3, .Proved)) is .None
+
+    let f_bad = vt_buf_filled_sym_fn(4, .Checked)
+    let inf_bad = walk_bir_cfg(m.types, f_bad, vt_c25_cfg(m, f_bad)?, .Infer)? ?? move f_bad
+    assert inf_bad.blocks[1].insts[5].op is .BufGet { bounds: .Checked, .. }
+    assert vt_c25_check_err(m, vt_buf_filled_sym_fn(4, .Proved)) is .Some(ProofInvalid { block: 1, inst: 5, kind: .IndexBounds, .. })
+}
+
+test "loop counter indexing recognizes a counter used only on SwapPlaces operand b" {
+    let types = vdw_accum_types()
+    let caps = VbCapMap { all: [], has_mut: false, regs: [], slots: [] }
+    let cases: Vec<(u32, u32, bool)> = [(0, 5, true), (5, 0, true), (0, 0, false)]
+    for (ia, ib, want) in cases {
+        let f = vdw_chain_indexed_fn(0, false)
+        f.blocks[2].insts[1] = vt_inst(.SwapPlaces {
+            a: dpt_place_idx(1, ia, .Checked),
+            b: dpt_place_idx(1, ib, .Checked),
+        })
+        let cfg = vbx_cfg(f)
+        let wi = vb_build_write_info(types, f, caps, true)
+        let between = Vec.filled(f.blocks.len(), true)
+        between[0] = false
+        between[f.blocks.len() - 1] = false
+        let got = vb_loop_indexed_by_counter(types, f, cfg, between, 1, vb_loop_scan(f, cfg, caps, wi, between, 1), 2)
+        assert got == want
+    }
 }

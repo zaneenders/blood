@@ -1,10 +1,11 @@
 # kmeans
 
-k-means clustering over row-major `f32` or `f64` samples, in pure Blood: no capabilities, no FFI,
-no `unsafe`. It covers what the Rust [`kmeans`](https://docs.rs/kmeans/2.0.2/kmeans/) crate
-(v2.0.2) does — Lloyd and mini-batch, k-means++ / random sample / random partition / given
-initial centroids, squared Euclidean and histogram distance, the crate's two stop rules — with
-validated input and results that do not depend on the thread count.
+k-means clustering over row-major `f32` or `f64` samples, in pure Blood: no FFI, no `unsafe`. The
+work is spread over `std.tasks.Tasks`, so the package declares `caps: [.Scheduler]`. It covers what
+the Rust [`kmeans`](https://docs.rs/kmeans/2.0.2/kmeans/) crate (v2.0.2) does — Lloyd and
+mini-batch, k-means++ / random sample / random partition / given initial centroids, squared
+Euclidean and histogram distance, the crate's two stop rules — with validated input and results
+that do not depend on the thread count.
 
 ```blood
 let m = provide { std.tasks.PoolTasks } {
@@ -47,9 +48,8 @@ follow the crate's `KMeansConfig::default()`.
   init and the mini-batch schedule). Rows are cut into blocks whose bounds depend only on the
   shape, and partial sums reduce in block order, so one thread and the whole pool give the same
   bits.
-- **Precision.** `f32` fits compute distances in `f32`. For 8+ features and up to 16 clusters,
-  Lloyd sums tiles of at most 32 rows in `f32` before widening. All other accumulation,
-  block reductions, means and stopping decisions use `f64`; centers round back to `f32`.
+- **Precision.** `f32` fits compute distances in `f32`. All accumulation, block reductions,
+  means and stopping decisions use `f64`; centers round back to `f32`.
 - **Exact pruning.** For wide rows, if the previous center is closer than a conservative
   fraction of its nearest neighbor gap, the triangle inequality rules out every other center.
   The dense path scores five samples against 16 centers at a time (8 for `f64`) using dot products.

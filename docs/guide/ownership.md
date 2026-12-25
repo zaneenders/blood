@@ -1,6 +1,6 @@
 # Ownership and Memory
 
-One writer or many readers, with **no lifetime syntax**: a place is a local or a path into one, and the checker works out where each view came from (its **origins**). There's no hidden reference counting, and you copy with `.clone()`. Exception: `s[a..b]` used as an owned `str` copies the text.
+One writer or many readers, with **no lifetime syntax**: a place is a local or a path into one, and the checker works out where each view came from (its **origins**). There's no hidden reference counting, and you copy with `.clone()`. A slice `s[a..b]` is a view too, even as a `str`. You can return a slice of a borrowed parameter; to keep an owned `str`, in a field or a `Vec<str>`, write `s[a..b].clone()`.
 
 ## Words
 - **Owner**: frees; `.clone()` duplicates. `.to_owned()` turns a `view str`/`view T` into an owner; a slice uses `.to_vec()`.
@@ -29,11 +29,11 @@ Write read param: `cannot_mutate_immutable_borrow`; move out: `moved_read_param`
 10. Arena slice confined to its `provide { std.mem.Arena }` block (`region_escape_return`).
 11. `view T` field keeps lender live through holder move/clone.
 12. `Vec<view str>` accepted (`std.text.split_views`); `Vec<str>` never views.
-13. Closures second-class: pass literals directly (`second_class_closure`).
+13. Capturing closures go straight into calls (`T -> R`); only functions and other closures can be stored, as `fn(T) -> R` (`unsupported:closure`, `second_class_closure`).
 14. View cannot outlive its lender's block.
 
 ## Zero-RC buffers
-- 64-bit `buf<T>` is 24 bytes `{ ptr, len, cap }`; `Vec`/`Box<T>` wrap one. `str` is 24 bytes, <=23 inline.
+- 64-bit `buf<T>` is 24B `{ ptr, len, cap }` (`Vec`); `Box<T>` is 8B. `str` is 24B, <=23 inline.
 - No hidden refcounts/CoW. `Shared<T>`, `Channel<T>`/`Sink<T>`, `std.sys.Waker` use atomics. Recursive enum cells are headerless, uniquely owned, deep-copied on `.clone()`.
 - Static (`cap == 0`) and borrowed text are never freed in place.
 - `v[i]`, `v[i].field`, `for x in v`, `Map.get_view` view until last use, never an owner; `Map.get`/`Vec.get` clone, `get_view` borrows.

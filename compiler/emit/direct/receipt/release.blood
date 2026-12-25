@@ -44,10 +44,6 @@ priv fn emit_trim_before_compile(n: u64, cfg: EmitConfig, plain_cc: CcIdentity, 
 /// Minimum released IR bytes that still triggers a post-release trim below `EMIT_TRIM_MIN_SHARDS`
 /// (e.g. a small number of very large shards).
 priv const EMIT_TRIM_AFTER_RELEASE_MIN_IR: u64 = 16u64 * 1024u64 * 1024u64
-/// Minimum RSS before trimming freed heap pages after `emit_receipt_release_ir` (matches
-/// `RELEASE_TRIM_MIN_RSS` in `compiler/query/session.blood`).
-priv const EMIT_TRIM_AFTER_RELEASE_MIN_RSS: u64 = 256u64 * 1024u64 * 1024u64
-
 /// Whether `n` shards and `ir_bytes` of released IR meet the non-RSS threshold for
 /// [[emit_trim_after_release]].
 priv fn emit_trim_after_release_eligible(n: u64, keep_ir: bool, ir_bytes: u64) -> bool {
@@ -62,11 +58,7 @@ priv fn emit_trim_after_release_eligible(n: u64, keep_ir: bool, ir_bytes: u64) -
 /// Skips empty batches, small incremental rebuilds (`n < EMIT_TRIM_MIN_SHARDS` with under 16 MiB
 /// of released IR), and low-RSS processes (`< 256 MiB`).
 priv fn emit_trim_after_release(n: u64, keep_ir: bool, ir_bytes: u64, rss: Option<u64>) -> bool {
-    if !emit_trim_after_release_eligible(n, keep_ir, ir_bytes) { return false }
-    match rss {
-        .Some(bytes) => bytes >= EMIT_TRIM_AFTER_RELEASE_MIN_RSS
-        .None => true
-    }
+    emit_trim_after_release_eligible(n, keep_ir, ir_bytes) && blood.query.release_should_trim(rss)
 }
 
 /// Trim after release only when the non-RSS threshold is met, skipping the RSS read otherwise.
@@ -118,7 +110,7 @@ priv fn emit_release_chunk(n: u64, width: u64) -> u64 {
     if per < EMIT_RELEASE_CHUNK_MIN { EMIT_RELEASE_CHUNK_MIN } else { per }
 }
 
-priv fn emit_release_bucket_total<T>(m: Map<u8, Vec<T>>) -> u64 {
+priv fn emit_release_bucket_total<K, T>(m: Map<K, Vec<T>>) -> u64 {
     let total: u64 = 0u64
     let vals: [Vec<T>] = m.values_view()
     for i in 0..vals.len() { total += vals[i].len() }
@@ -142,14 +134,14 @@ priv fn emit_release_input_is_big(inp: DirectEmitInput) -> bool {
     let m = EMIT_RELEASE_PAR_MIN
     if inp.fn_units.len() >= m || inp.table.callees.len() >= m || inp.table.consts.len() >= m ||
         inp.table.nominals.len() >= m || inp.table.labels.len() >= m || inp.table.nominal_labels.len() >= m ||
-        emit_release_bucket_total<EmittedUnit>(inp.const_units) >= m { return true }
-    if inp.pending is Option.Some(p) && emit_release_bucket_total<ConstShardRow>(p.consts) >= m { return true }
+        emit_release_bucket_total<u8, EmittedUnit>(inp.const_units) >= m { return true }
+    if inp.pending is Option.Some(p) && emit_release_bucket_total<u8, ConstShardRow>(p.consts) >= m { return true }
     inp.leaf_plan is Option.Some(r) && (
         r.leaf_pool.len() >= m || r.const_pool.len() >= m || r.predecoded.len() >= m ||
-        emit_release_bucket_total<ShardPrivateUnit>(r.private_by_bucket) >= m ||
-        emit_release_bucket_total<(str, blood.Hash)>(r.digests_by_bucket) >= m ||
-        emit_release_bucket_total<(str, blood.Hash)>(r.const_digests_by_bucket) >= m ||
-        emit_release_bucket_total<u32>(r.leaf_idxs_by_bucket) >= m
+        emit_release_bucket_total<ShardBucket, ShardPrivateUnit>(r.private_by_bucket) >= m ||
+        emit_release_bucket_total<ShardBucket, (str, blood.Hash)>(r.digests_by_bucket) >= m ||
+        emit_release_bucket_total<ShardBucket, (str, blood.Hash)>(r.const_digests_by_bucket) >= m ||
+        emit_release_bucket_total<ShardBucket, u32>(r.leaf_idxs_by_bucket) >= m
     )
 }
 
@@ -161,8 +153,8 @@ priv fn emit_release_map_vecs<K, T: std.Portable>(mut m: Map<K, Vec<T>>, width: 
     })
 }
 
-priv fn emit_release_bucket_map<T: std.Portable>(mut m: Map<u8, Vec<T>>) needs { std.tasks.Tasks } {
-    if m.len() < 2u64 || emit_release_bucket_total<T>(m) < EMIT_RELEASE_PAR_MIN { return }
+priv fn emit_release_bucket_map<K, T: std.Portable>(mut m: Map<K, Vec<T>>) needs { std.tasks.Tasks } {
+    if m.len() < 2u64 || emit_release_bucket_total<K, T>(m) < EMIT_RELEASE_PAR_MIN { return }
     let all: [Vec<T>] = m.values_view_mut()
     std.tasks.par_for_chunks_mut<Vec<T>>(mut all, 1u64, |_c: u64, mut part: [Vec<T>]| -> () {
         for item in mut part { item = Vec.new<T>() }
@@ -284,9 +276,9 @@ priv fn emit_release_leaf_plan(move rlp: ReleaseLeafPlan, width: u64, mut bulk: 
             for item in mut part { item = Option.None }
         })
     }
-    emit_release_bucket_map<ShardPrivateUnit>(mut rlp.private_by_bucket)
-    emit_release_bucket_map<(str, blood.Hash)>(mut rlp.digests_by_bucket)
-    emit_release_bucket_map<(str, blood.Hash)>(mut rlp.const_digests_by_bucket)
+    emit_release_bucket_map<ShardBucket, ShardPrivateUnit>(mut rlp.private_by_bucket)
+    emit_release_bucket_map<ShardBucket, (str, blood.Hash)>(mut rlp.digests_by_bucket)
+    emit_release_bucket_map<ShardBucket, (str, blood.Hash)>(mut rlp.const_digests_by_bucket)
     bulk.push(EmitReleaseSlot.LeafPlan(move rlp))
 }
 

@@ -1,14 +1,17 @@
 # Maintaining the Pico 2 branch
 
-Keep `embedded` as a short patch series on a tagged Blood release. Work in a
+Merge upstream `dev` into `embedded` without rewriting published history.
+Keep release candidates pinned to specific commits. Work in a
 separate worktree with its own .blood store. Keep application code, SDK setup,
 board addresses and USB recovery in the firmware project.
 
 ## Pin and patch inventory
 
-Base **v0.0.20** (aca318dd), local candidate **0.0.20003**. The executable
-reports 0.0.20. The candidate number selects a compiler and sealed std-store
-pair. Never reuse a candidate directory or change the host default.
+The current integration tracks upstream dev at `10dffe3a`. Use the seed
+recorded in `.github/release/seed.json` (v0.0.22 for this integration).
+The earlier candidate 0.0.20003 was built at 7cc8b8c7 on v0.0.20.
+Keep its compiler and sealed std-store together for rollback. Build each
+new pair in a fresh directory and leave the host default unchanged.
 
 | Commit | Scope | Retirement condition |
 | --- | --- | --- |
@@ -20,26 +23,26 @@ pair. Never reuse a candidate directory or change the host default.
 Imported patch SHA-256 is
 `f6042432d8db06ba198049bae84077cbe543ad589a8f01998f7433c663f8d627`.
 It is already applied. The older cortex-m33 fork lacks the native emitter.
-The port uses this release's existing comptime purity gate and alias verifier.
-It omits the later frame_layout files. Both LLVM operations are impure, even
-when the loaded value is discarded. Review staged evaluation and frame
-handling again when the base changes.
+The dev integration uses the current frame layout and compile-time
+nondeterminism checks. Both LLVM operations are impure, even when the
+loaded value is discarded. The Cortex-M33 target uses the freestanding
+runtime and the EABI hard-float environment in the target contract.
 
 ## Bootstrap in isolation
 
 Run from the embedded branch with a fresh output directory. Build the compiler
-before exposing new intrinsic declarations to the stock seed. The detached
-worktree at the native lowering commit contains the complete compiler.
-Use the full branch for the matching std and for development.
+before exposing new intrinsic declarations to the stock seed. Use the repository bootstrap script to stage a copy without the new
+MMIO declarations. Build the matching standard library from the full tree.
 
 ```sh
 set -e
 out=$(mktemp -d)
-prefix="$out/v0.0.20003"
-seed="$HOME/.blood/toolchains/v0.0.20/blood"
+prefix="$out/candidate"
+seed="$HOME/.blood/toolchains/v0.0.22/blood"
 mkdir "$prefix"
 export BLOOD_TOOLCHAIN=local
-git worktree add --detach "$out/bootstrap" b81961e7
+tools/stage-bootstrap-ws.sh "$out/bootstrap"
+mv "$out/bootstrap/std/mmio.blood" "$out/mmio.blood"
 (
   cd "$out/bootstrap"
   "$seed" load --stage-only .
@@ -77,13 +80,13 @@ Volatile provides no synchronization or ordering against ordinary memory.
 
 ## Updating and retiring
 
-1. Record the old base and tip. Start a trial branch and clean worktree at
-   the next upstream release tag. Inspect upstream changes and cherry-pick
-   only the missing commits in dependency order. Split the imported patch
-   if upstream covers only part. Avoid carrying duplicate implementations.
+1. Record the old base and tip. Fast-forward the fork's dev branch from
+   upstream. Merge that exact commit in a clean embedded worktree. Keep
+   upstream changes and port only the missing downstream functionality.
+   Check for release-specific backports that no longer apply.
 2. Resolve conflicts in the new release's owners. Recheck effects, purity,
-   intrinsic IDs, wire compatibility, ABI and backend routing. Compare the
-   old and new series with git range-diff. Refresh this inventory, seed,
+   intrinsic IDs, wire compatibility, ABI and backend routing. Review the
+   remaining diff against the new upstream commit. Refresh this inventory, seed,
    bootstrap revision and local candidate number.
 3. Drop a patch once its retirement gate passes without it. Keep regression
    coverage and migrate callers in the same update. Seal a fresh store,

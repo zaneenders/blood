@@ -533,9 +533,9 @@ pub fn test_skip_reason_ok(reason: str) -> bool {
     reason.trim().len() > 0u64
 }
 
-/// The `TARGET_OS_WORDS` bit for a 0..3 OS tag (`0`=linux, `1`=macos, `2`=windows, `3`=wasm).
+/// Hosted and Wasm tags use bits 0..3. Bit 4 selects unrestricted exports on bare metal.
 pub fn target_os_bit(os_tag: u8) -> u8 {
-    if os_tag < 4u8 { 1u8 << os_tag } else { 0u8 }
+    if os_tag <= 4u8 { 1u8 << os_tag } else { 0u8 }
 }
 
 /// Nominal variants carry their 16-byte origin; a structural kind cannot accidentally acquire one.

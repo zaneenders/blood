@@ -67,6 +67,10 @@ priv fn idiom_match_invar_u64(ctx: IdiomCtx, written: Vec<u32>, reg: u32, use_po
                     Option<IdiomScalar>.Some(IdiomScalar.Slot { slot: s })
                 } else { Option<IdiomScalar>.None }
             }
+            .SliceLen | .BufLen => {
+                let inst = ctx.f.blocks[ctx.seq.steps.blk[pos]].insts[ctx.seq.steps.idx[pos]]
+                idiom_classify_len(ctx.m, ctx.f, ctx.env, inst, ctx.ops[ctx.seq.steps.flat[pos]])
+            }
             _ => Option<IdiomScalar>.None
         }
         _ => Option<IdiomScalar>.None
@@ -106,6 +110,16 @@ priv fn idiom_match_unit_step(ctx: IdiomCtx, idx_slot: u32, src: u32, write_pos:
     let rr = idiom_resolve(ctx, rhs, pos)
     let ok = (idiom_is_idx_load(ctx, lhs, pos, idx_slot) && idiom_is_uconst(rr, 64u64, 1u64))
         || (idiom_is_idx_load(ctx, rhs, pos, idx_slot) && idiom_is_uconst(lr, 64u64, 1u64))
+    if ok { Option<u64>.Some(ctx.seq.steps.flat[pos]) } else { Option<u64>.None }
+}
+
+priv fn idiom_match_unit_dec(ctx: IdiomCtx, idx_slot: u32, src: u32, write_pos: u64) -> Option<u64> {
+    let .InLoop { pos } = idiom_resolve(ctx, src, write_pos) else { return Option<u64>.None }
+    if pos < ctx.seq.hdr_end { return Option<u64>.None }
+    let BirOp.Binary { operand_ty, op, lhs, rhs, .. } = ctx.ops[ctx.seq.steps.flat[pos]] else { return Option<u64>.None }
+    if !idiom_is_sub(op) || !idiom_is_u64_ty(ctx.m, operand_ty) { return Option<u64>.None }
+    let rr = idiom_resolve(ctx, rhs, pos)
+    let ok = idiom_is_idx_load(ctx, lhs, pos, idx_slot) && idiom_is_uconst(rr, 64u64, 1u64)
     if ok { Option<u64>.Some(ctx.seq.steps.flat[pos]) } else { Option<u64>.None }
 }
 
